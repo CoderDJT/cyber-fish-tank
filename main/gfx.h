@@ -26,7 +26,7 @@ static const int OFF_Y = 0;
 // times, so a finished frame goes straight to the DMA with no swap pass, and
 // what was not drawn over last frame is still the backdrop. Every write reads
 // and writes through sw16(); the colour maths in between stays native.
-extern uint16_t* FB;       // composite target, internal RAM
+extern uint16_t* FB;       // composite target, PSRAM in the Wi-Fi build
 extern const uint16_t* BGPIC;  // backdrop photo, baked RGB565 in flash (320x240)
 
 // Put the backdrop back, rows [y0,y1), wherever the last frame drew. On the

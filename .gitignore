@@ -19,5 +19,6 @@ __pycache__/
 !/.env.example
 /.idea/
 /.vscode/
+/miniprogram/project.private.config.json
 Thumbs.db
 .DS_Store

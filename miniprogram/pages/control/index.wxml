@@ -1,0 +1,78 @@
+<view class="page">
+  <view class="hero">
+    <view class="hero-title">鱼缸控制</view>
+    <view class="hero-status"><view class="dot {{wifiOnline ? 'online' : ''}}" />{{wifiText}}</view>
+  </view>
+
+  <view wx:if="{{hint}}" class="notice">{{hint}}</view>
+
+  <view class="card">
+    <view class="card-title">蓝牙连接</view>
+    <button wx:if="{{!connected}}" class="primary" disabled="{{busy || scanning}}" bindtap="scan">{{scanning ? '正在搜索…' : '搜索鱼缸'}}</button>
+    <view wx:if="{{!connected}}" wx:for="{{devices}}" wx:key="id" class="device-row">
+      <view class="device-name">{{item.name}} <text class="rssi">{{item.rssi}} dBm</text></view>
+      <button class="mini" size="mini" disabled="{{busy}}" data-id="{{item.id}}" bindtap="connect">连接</button>
+    </view>
+    <view wx:if="{{connected}}" class="row actions">
+      <button class="secondary" disabled="{{busy}}" bindtap="refresh">刷新状态</button>
+      <button class="secondary" disabled="{{busy}}" bindtap="disconnect">断开</button>
+    </view>
+  </view>
+
+  <view class="card" wx:if="{{connected}}">
+    <view class="card-title">Wi-Fi 配网</view>
+    <picker wx:if="{{wifiOptions.length}}" range="{{wifiOptions}}" value="{{wifiIndex + 1}}" disabled="{{busy}}" bindchange="chooseWifi">
+      <view class="field picker">{{wifiOptions[wifiIndex + 1]}} <text class="chevron">›</text></view>
+    </picker>
+    <view class="row actions" wx:if="{{wifiSearch}}">
+      <button class="secondary" disabled="{{busy}}" bindtap="scanWifi">{{wifiSearching ? '正在搜索…' : '重新搜索 Wi-Fi'}}</button>
+      <button class="secondary" wx:if="{{!wifiManual}}" disabled="{{busy}}" bindtap="enterWifiManually">手动填写</button>
+    </view>
+    <input wx:if="{{wifiManual}}" class="field" placeholder="2.4 GHz Wi-Fi 名称" value="{{ssid}}" data-name="ssid" bindinput="input" />
+    <input wx:if="{{wifiManual || (wifiIndex >= 0 && wifiSecure)}}" class="field" placeholder="Wi-Fi 密码" password value="{{password}}" data-name="password" bindinput="input" />
+    <button wx:if="{{wifiManual || wifiIndex >= 0}}" class="primary" disabled="{{busy}}" bindtap="provision">连接 Wi-Fi</button>
+  </view>
+
+  <view class="card" wx:if="{{connected}}">
+    <view class="card-title">显示画面</view>
+    <view class="chips">
+      <button class="chip {{mode === 0 ? 'selected' : ''}}" data-id="0" disabled="{{busy}}" bindtap="show">自动轮播</button>
+      <button wx:for="{{sceneChoices}}" wx:key="id" class="chip {{mode === item.id ? 'selected' : ''}}"
+              data-id="{{item.id}}" disabled="{{busy}}" bindtap="show">{{item.name}}</button>
+    </view>
+    <view class="divider" />
+    <view class="card-title">轮播顺序与时长</view>
+    <view class="chips selector">
+      <button wx:for="{{sceneChoices}}" wx:key="id" class="chip {{item.selected ? 'selected' : ''}}"
+              data-id="{{item.id}}" disabled="{{busy}}" bindtap="addRemove">{{item.selected ? '✓ ' : '+ '}}{{item.name}}</button>
+    </view>
+    <view wx:for="{{scenes}}" wx:key="id" class="scene-row">
+      <view class="scene-name">{{item.name}}</view>
+      <input class="duration" type="number" maxlength="3" value="{{item.seconds}}" data-index="{{index}}" bindinput="duration" />
+      <text class="unit">秒</text>
+      <button class="arrow" disabled="{{busy || index === 0}}" data-index="{{index}}" data-step="-1" bindtap="move" aria-label="上移">↑</button>
+      <button class="arrow" disabled="{{busy || index === scenes.length - 1}}" data-index="{{index}}" data-step="1" bindtap="move" aria-label="下移">↓</button>
+    </view>
+    <button class="primary" disabled="{{busy}}" bindtap="savePlaylist">保存并开启轮播</button>
+  </view>
+
+  <view class="card" wx:if="{{connected}}">
+    <view class="card-title">天气位置与时区</view>
+    <picker range="{{regions}}" value="{{region}}" bindchange="chooseRegion">
+      <view class="field picker">{{regions[region]}} <text class="chevron">›</text></view>
+    </picker>
+    <picker range="{{cityNames}}" value="{{cityIndex}}" bindchange="chooseCity">
+      <view class="field picker">{{cityNames[cityIndex]}} <text class="chevron">›</text></view>
+    </picker>
+    <view wx:if="{{city === 0}}" class="row coordinate-row">
+      <input class="field" value="{{latitude}}" placeholder="纬度" data-name="latitude" bindinput="input" />
+      <input class="field" value="{{longitude}}" placeholder="经度" data-name="longitude" bindinput="input" />
+    </view>
+    <view class="row timezone">
+      <text>UTC 时差（分钟）</text>
+      <input class="duration" value="{{utcMinutes}}" data-name="utcMinutes" bindinput="input" />
+    </view>
+    <button class="primary" disabled="{{busy}}" bindtap="saveLocation">保存位置</button>
+    <view class="credit">天气数据来自 Open-Meteo</view>
+  </view>
+</view>

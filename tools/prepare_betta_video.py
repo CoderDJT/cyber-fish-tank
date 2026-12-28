@@ -120,6 +120,33 @@ def fade_loop(frames, fade_frames):
             yield cv2.convertScaleAbs(frame, alpha=t * t * (3 - 2 * t))
 
 
+def pass_by_edges(frames, edge_frames):
+    if not 1 < edge_frames < len(frames) / 2:
+        raise ValueError("The clip is too short for separate entrance and exit")
+
+    first_x, _, first_width, _ = cv2.boundingRect(frames[0].max(axis=2))
+    last_x, _, _, _ = cv2.boundingRect(frames[-1].max(axis=2))
+    entry_start = -first_x - first_width - 2
+    exit_end = WIDTH - last_x + 2
+    positions = np.arange(WIDTH, dtype=np.float32)
+    edge_distance = np.minimum(positions, WIDTH - 1 - positions)
+    edge_opacity = np.minimum(1, edge_distance / 10)[None, :, None]
+
+    def place(frame, offset):
+        transform = np.float32([[1, 0, offset], [0, 1, 0]])
+        shifted = cv2.warpAffine(frame, transform, (WIDTH, HEIGHT), flags=cv2.INTER_LINEAR)
+        return np.rint(shifted * edge_opacity).astype(np.uint8)
+
+    # Play all source frames in order. Ease the extra horizontal movement
+    # to zero at the joins with the fixed shot, and reset while offscreen.
+    progress = np.linspace(0, 1, edge_frames)
+    yield from frames[edge_frames:-edge_frames]
+    for frame, t in zip(frames[-edge_frames:], progress):
+        yield place(frame, exit_end * t ** 2)
+    for frame, t in zip(frames[:edge_frames], progress):
+        yield place(frame, entry_start * (1 - t) ** 2)
+
+
 def swim_clip(frames):
     """Carry the real fin movement around an oval and turn at both ends."""
     origin = np.float32([(WIDTH - 1) / 2, (HEIGHT - 1) / 2])
@@ -165,9 +192,13 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--swim", action="store_true", help="Swim across the screen and turn back")
     modes.add_argument("--keep-camera", action="store_true", help="Keep the filmed position and fade at the cut")
+    modes.add_argument("--pass-through", action="store_true", help="Enter from the left and exit on the right")
     args = parser.parse_args()
-    frames = list(frame_clip(read_frames(args.video, args.start, args.end), keep_camera=args.keep_camera))
-    if args.keep_camera:
+    frames = list(frame_clip(read_frames(args.video, args.start, args.end),
+                             keep_camera=args.keep_camera or args.pass_through))
+    if args.pass_through:
+        clip = list(pass_by_edges(frames, round(1.8 * FPS)))
+    elif args.keep_camera:
         clip = list(fade_loop(frames, args.overlap))
         # Enter the scene with the fish visible and keep the fade at the loop cut.
         clip = clip[args.overlap:] + clip[:args.overlap]

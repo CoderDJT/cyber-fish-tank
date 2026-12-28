@@ -16,15 +16,38 @@ idf.py build
 
 可用 `idf.py -p PORT flash` 烧录，将 `PORT` 换成实际串口。若接线不同，或透过棱镜看到的方向需要调整，运行 `idf.py menuconfig`，打开 **Prism aquarium display**，修改 GPIO、方向或屏幕行偏移后重新编译。固件的自定义分区表给应用保留了 4 MiB，并沿用原来的 NVS 地址。
 
+## Wi-Fi 联网版
+
+联网版保留水草缸、斗鱼和沉木缸，加入时钟和天气画面。默认按水草缸 30 秒、斗鱼 30 秒、时钟 15 秒、天气 15 秒轮播。Wi-Fi 联网后自动校时，天气位置默认是北京（UTC+8）。中文天气画面显示当前气温、湿度、天气状况，以及未来三天的日期、天气和最低、最高温度。天气每 10 分钟从 [Open-Meteo](https://open-meteo.com/en/docs) 更新一次，个人非商业使用无需 API 密钥。
+
+使用单独的配置和构建目录编译联网版。它默认使用适合这块棱镜的方向设置（LovyanGFX 方向值 `5`），应用分区为 8 MiB。
+
+```powershell
+$wifiConfig = Join-Path $PWD 'build-wifi/sdkconfig'
+idf.py -B build-wifi -D "SDKCONFIG=$wifiConfig" -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.wifi.defaults' build
+idf.py -B build-wifi -p COM18 flash
+```
+
+将 `COM18` 换成板子的实际串口。首次换装联网版需要烧录完整固件，以更新分区表，原 NVS 地址保持一致。
+
+上面的 `idf.py flash` 按分区写入，会保留 NVS 数据。使用 `aquarium-wifi-s3-merged.bin` 整包时，烧录地址为 `0x0`，写入范围包含 NVS。
+
+1. 在微信开发者工具中导入 [`miniprogram`](miniprogram)，使用有权限的微信小程序 AppID，在手机微信中真机预览。
+2. 打开手机蓝牙，在小程序中点「搜索鱼缸」，选择 `CyberTank WiFi`。手机弹出蓝牙配对窗口时，输入鱼缸屏幕上的六位配对码。
+3. 蓝牙配对后，鱼缸会自动搜索附近的 2.4 GHz Wi-Fi。在小程序里选择网络并输入密码。隐藏网络可手动填写。天气支持江苏 13 个、安徽 16 个地级市，也可以填写自定义经纬度与 UTC 时差。
+4. 选择固定画面或自动轮播。勾选要显示的画面，用箭头调整顺序，为各画面设置 5–900 秒的停留时间，然后保存。配网和显示设置保存在设备上，关掉小程序后仍可运行。
+
+联网版还支持串口指令 `VIEW CLOCK` 和 `VIEW WEATHER`。
+
 ## 斗鱼素材
 
-斗鱼特写来自 InfinityLooper 的 [黑底红斗鱼视频](https://infinitylooper.com/free/animated-backgrounds/betta-fish-against-a-dark-background)，遵循 [InfinityLooper 素材条款](https://infinitylooper.com/terms)。素材使用网站公开提供的 640×360 无声预览。选取 4.4–12.4 秒，以同一个取景框保留原片中的游动距离、抬头和鳍部动作。循环接点短暂淡出后淡入。固件从 Flash 读取 240 帧，以 30 帧/秒播放 8 秒循环。
+斗鱼特写来自 InfinityLooper 的 [黑底红斗鱼视频](https://infinitylooper.com/free/animated-backgrounds/betta-fish-against-a-dark-background)，遵循 [InfinityLooper 素材条款](https://infinitylooper.com/terms)。素材使用网站公开提供的 640×360 无声预览。选取 4.4–12.4 秒，保留原片的抬头、摆鳍和中段游动。首尾取景让斗鱼从右侧游出后再从左侧游入，循环接点落在鱼离开画面时。固件从 Flash 读取 240 帧，以 30 帧/秒播放 8 秒循环。
 
 重新制作视频帧需要 Python、OpenCV、NumPy 和 Pillow。将素材视频放在 `build` 目录，以下命令以 `betta-infinitylooper-public-preview.mp4` 为输入。
 
 ```text
-python tools/prepare_betta_video.py build/betta-infinitylooper-public-preview.mp4 build/betta-original-motion-frames.rgb --start 4.4 --end 12.4 --overlap 10 --keep-camera
-python tools/pack_betta_frames.py build/betta-original-motion-frames.rgb main/assets/betta_loop.bfr --preview build/betta-original-motion-preview.webp
+python tools/prepare_betta_video.py build/betta-infinitylooper-public-preview.mp4 build/betta-edge-frames.rgb --start 4.4 --end 12.4 --pass-through
+python tools/pack_betta_frames.py build/betta-edge-frames.rgb main/assets/betta_loop.bfr --preview build/betta-edge-preview.webp
 ```
 
 早期预渲染使用的纹理 `main/assets/betta_portrait.rgba` 取自 ivabalk 的 [Male Betta](https://commons.wikimedia.org/wiki/File:Male_Betta_-34245661920.jpg)，按 [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/) 授权。`main/assets/betta_veiltail.rgba` 取自 Luca Mandolesi 发布到公有领域的 [蓝红帘尾斗鱼照片](https://commons.wikimedia.org/wiki/File:Betta_splendens_colore.JPG)。

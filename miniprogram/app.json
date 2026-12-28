@@ -1,0 +1,11 @@
+{
+  "pages": ["pages/control/index"],
+  "window": {
+    "navigationBarTitleText": "赛博鱼缸",
+    "navigationBarTextStyle": "white",
+    "navigationBarBackgroundColor": "#102826",
+    "backgroundColor": "#eef3ef"
+  },
+  "style": "v2",
+  "sitemapLocation": "sitemap.json"
+}

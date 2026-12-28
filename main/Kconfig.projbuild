@@ -34,4 +34,9 @@ menu "Prism aquarium display"
         range 0 80
         default 0
 
+    config AQUARIUM_NETWORK
+        bool "Wi-Fi clock, weather and BLE configuration"
+        depends on BT_NIMBLE_ENABLED && SPIRAM
+        default n
+
 endmenu

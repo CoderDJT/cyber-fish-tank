@@ -1,12 +1,13 @@
 #pragma GCC optimize("O3")
+#include "sdkconfig.h"
 #include "gfx.h"
 
-// Statically allocated: the C3's heap comes up fragmented into a largest
-// contiguous block of only ~155KB (measured at the top of setup), which a
-// 153,600-byte runtime malloc loses by 2KB once the SPI driver and LGFX have
-// taken their share. A .bss array is placed by the linker, so it always fits.
+#if CONFIG_AQUARIUM_NETWORK
+uint16_t* FB = nullptr;  // Allocated in PSRAM during setup.
+#else
 static uint16_t fbMem[FB_W * FB_H] __attribute__((aligned(8)));
 uint16_t* FB = fbMem;
+#endif
 const uint16_t* BGPIC = nullptr;
 
 int16_t gDirtyLo[FB_H], gDirtyHi[FB_H];

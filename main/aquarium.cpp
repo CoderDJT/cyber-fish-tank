@@ -17,6 +17,13 @@
 #include "driver/uart.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
+#if CONFIG_AQUARIUM_NETWORK
+#include <algorithm>
+#include <cstring>
+#include "esp_attr.h"
+#include "aquarium_network.h"
+#include "network_screen.h"
+#endif
 
 extern uint32_t tRestore[2], tSeg[2], tExtra[2];
 
@@ -34,6 +41,8 @@ static const char* viewName(DisplayMode view) {
     case DisplayMode::Planted: return "PLANTED";
     case DisplayMode::Prism: return "PRISM";
     case DisplayMode::Betta: return "BETTA";
+    case DisplayMode::Clock: return "CLOCK";
+    case DisplayMode::Weather: return "WEATHER";
     case DisplayMode::Auto: return "AUTO";
   }
   return "AUTO";
@@ -193,6 +202,10 @@ static void runCommand(char* line) {
       if (!strcasecmp(tok[1], "PLANTED")) mode = DisplayMode::Planted;
       else if (!strcasecmp(tok[1], "PRISM")) mode = DisplayMode::Prism;
       else if (!strcasecmp(tok[1], "BETTA")) mode = DisplayMode::Betta;
+#if CONFIG_AQUARIUM_NETWORK
+      else if (!strcasecmp(tok[1], "CLOCK")) mode = DisplayMode::Clock;
+      else if (!strcasecmp(tok[1], "WEATHER")) mode = DisplayMode::Weather;
+#endif
       else if (!strcasecmp(tok[1], "AUTO")) mode = DisplayMode::Auto;
       else { std::puts("ERROR: VIEW [AUTO|PLANTED|PRISM|BETTA]"); return; }
       modeSinceMs = nowMs;
@@ -202,7 +215,15 @@ static void runCommand(char* line) {
     }
     if (mode == DisplayMode::Auto) std::fputs("VIEW AUTO -> ", stdout);
     else std::fputs("VIEW ", stdout);
+#if CONFIG_AQUARIUM_NETWORK
+    std::puts(viewName(sceneAt(aquariumNetworkSnapshot().playlist, mode, nowMs - modeSinceMs).view));
+#else
     std::puts(viewName(sceneAt(mode, nowMs - modeSinceMs)));
+#endif
+#if CONFIG_AQUARIUM_NETWORK
+  } else if (!strcasecmp(tok[0], "WIFI") && n == 2 && !strcasecmp(tok[1], "SCAN")) {
+    std::puts(requestAquariumWifiScan() ? "WIFI SCAN STARTED" : "WIFI SCAN UNAVAILABLE");
+#endif
   } else if (!strcasecmp(tok[0], "VIS")) {
     if (n >= 2 && !strcasecmp(tok[1], "OFF")) visitorsSummon(-1);
     else if (n >= 2 && (!strcasecmp(tok[1], "OCT") || !strcasecmp(tok[1], "OCTOPUS"))) visitorsSummon(2);
@@ -313,6 +334,10 @@ static float autoTap = 20.0f;
 // asynchronously when it fits one hardware descriptor run (32KB); a larger one
 // falls back to a blocking chunk loop. 240x48x2 = 23040 B stays under that.
 static const int BANDS = 5;
+#if CONFIG_AQUARIUM_NETWORK
+static constexpr int dmaRows = 24;
+DMA_ATTR static uint16_t dmaBand[dmaRows * FB_W];
+#endif
 
 // ---------------------------------------------------------------------------
 // Send the composed frame in bands on the second core. The simulation can
@@ -327,9 +352,19 @@ static void pusher(void*) {
     for (int b = 0; b < BANDS; b++) {
       const int y0 = b * SCR_H / BANDS;
       const int y1 = (b + 1) * SCR_H / BANDS;
+#if CONFIG_AQUARIUM_NETWORK
+      // LovyanGFX's SPI DMA reads internal memory while the frame lives in PSRAM.
+      for (int y = y0; y < y1; y += dmaRows) {
+        const int rows = std::min(dmaRows, y1 - y);
+        std::memcpy(dmaBand, FB + (size_t)y * FB_W, rows * FB_W * sizeof(uint16_t));
+        tft.pushImageDMA(0, y, FB_W, rows, reinterpret_cast<lgfx::swap565_t*>(dmaBand));
+        while (tft.dmaBusy()) vTaskDelay(1);
+      }
+#else
       tft.pushImageDMA(0, y0, FB_W, y1 - y0,
                        (lgfx::swap565_t*)(FB + (size_t)y0 * FB_W));
       while (tft.dmaBusy()) vTaskDelay(1);
+#endif
       xSemaphoreGive(semBand);                 // these rows are free again
     }
     tft.endWrite();
@@ -380,8 +415,11 @@ static void setup() {
   ESP_ERROR_CHECK(gpio_set_level(backlight, 1));
 #endif
 
-  // FB lives in .bss (gfx.cpp) - the runtime heap cannot hold it, see there.
-  std::printf("framebuffer %ux%u (%u B, static), free internal %u\n",
+#if CONFIG_AQUARIUM_NETWORK
+  FB = static_cast<uint16_t*>(heap_caps_calloc(FB_W * FB_H, sizeof(*FB), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  ESP_ERROR_CHECK(FB ? ESP_OK : ESP_ERR_NO_MEM);
+#endif
+  std::printf("framebuffer %ux%u (%u B), free internal %u\n",
                 FB_W, FB_H, (unsigned)((size_t)FB_W * FB_H * sizeof(uint16_t)),
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
@@ -418,6 +456,9 @@ static void setup() {
   std::printf("free heap %u B, drawing on core %d\n",
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 xPortGetCoreID());
+#if CONFIG_AQUARIUM_NETWORK
+  startAquariumNetwork();
+#endif
 }
 
 static void loop() {
@@ -428,10 +469,42 @@ static void loop() {
 
   uint32_t now = micros();
   const uint64_t nowMs = monotonicMs();
+#if CONFIG_AQUARIUM_NETWORK
+  static uint32_t playlistRevision = 0;
+  static uint32_t viewRevision = 0;
+  const auto network = aquariumNetworkSnapshot();
+  if (network.viewRevision != viewRevision) {
+    viewRevision = network.viewRevision;
+    mode = network.requestedView;
+    modeSinceMs = nowMs;
+  }
+  if (network.playlistRevision != playlistRevision) {
+    playlistRevision = network.playlistRevision;
+    if (mode == DisplayMode::Auto) modeSinceMs = nowMs;
+  }
+  const auto scene = sceneAt(network.playlist, mode, nowMs - modeSinceMs);
+  const DisplayMode view = scene.view;
+  const uint64_t clipElapsedMs = scene.elapsedMs;
+  const bool card = network.pairingCode >= 0 || view == DisplayMode::Clock || view == DisplayMode::Weather;
+  static DisplayMode lastCard = DisplayMode::Auto;
+  static int32_t lastPin = -1;
+  static uint64_t lastCardSecond = 0;
+  if (card && lastCard == view && lastPin == network.pairingCode && lastCardSecond == nowMs / 1000) {
+    pollConsole();
+    vTaskDelay(1);
+    return;
+  }
+  lastCard = card ? view : DisplayMode::Auto;
+  lastPin = network.pairingCode;
+  lastCardSecond = nowMs / 1000;
+#else
   const uint64_t elapsedMs = nowMs - modeSinceMs;
   const DisplayMode view = sceneAt(mode, elapsedMs);
-  const bool singleBetta = view == DisplayMode::Betta;
   const uint64_t clipElapsedMs = mode == DisplayMode::Auto ? elapsedMs % sceneDurationMs : elapsedMs;
+  const bool card = false;
+#endif
+  const bool singleBetta = !card && view == DisplayMode::Betta;
+  const bool aquascape = !card && !singleBetta;
   const int bettaFrame = singleBetta ? bettaFrameAt(clipElapsedMs) : -1;
   if (singleBetta && bettaFrame == lastBettaFrame) {
     // Hold the current frame until the clip clock advances. Sending the same
@@ -451,8 +524,8 @@ static void loop() {
   if (recLeft > 0) dt = REC_DT;
 #endif
 
-  if (!singleBetta) autoTap -= dt;
-  if (!singleBetta && autoTap <= 0) {
+  if (aquascape) autoTap -= dt;
+  if (aquascape && autoTap <= 0) {
     autoTap = 35.0f + (float)esp_random() / 4294967296.0f * 20.0f;
     float tx = 20 + (float)esp_random() / 4294967296.0f * 200.0f;
     float ty = VIEW::y0 + (float)esp_random() / 4294967296.0f * (VIEW::y1 - VIEW::y0);
@@ -461,7 +534,7 @@ static void loop() {
 
   static uint32_t accDraw = 0, accWait = 0, accStep = 0;
 
-  if (!singleBetta) {
+  if (aquascape) {
     setAquascapeView(view == DisplayMode::Planted ? AquascapeView::Planted : AquascapeView::Prism);
     beginAquascapeFrame(static_cast<uint32_t>(nowMs));
   }
@@ -475,7 +548,7 @@ static void loop() {
     xSemaphoreTake(semBand, portMAX_DELAY);
     const int y0 = b * SCR_H / BANDS;
     const int y1 = (b + 1) * SCR_H / BANDS;
-    if (singleBetta) {
+    if (!aquascape) {
       std::memset(FB + static_cast<size_t>(y0) * FB_W, 0,
                   static_cast<size_t>(y1 - y0) * FB_W * sizeof(uint16_t));
     } else {
@@ -485,6 +558,11 @@ static void loop() {
   xSemaphoreTake(semDone, portMAX_DELAY);
   uint32_t m1 = micros();
 
+#if CONFIG_AQUARIUM_NETWORK
+  if (card) {
+    drawNetworkScreen(view, network);
+  } else
+#endif
   if (singleBetta) {
     drawBettaFrame(bettaFrame);
   } else {
@@ -494,7 +572,7 @@ static void loop() {
     renderBand(sim, 0, SCR_H, false);
   }
   uint32_t m2 = micros();
-  if (!singleBetta && secretT >= 0.0f) {
+  if (aquascape && secretT >= 0.0f) {
     fadeSecret(0, SCR_H);
     drawSecret(0, SCR_H);
   }
@@ -511,12 +589,12 @@ static void loop() {
 
   // ... and while it goes out, the next frame's simulation
   pollConsole();
-  if (!singleBetta && secretT >= 0.0f) {
+  if (aquascape && secretT >= 0.0f) {
     secretT += dt;
     if (secretT > SECRET_HOLD + SECRET_FADE) secretT = -1.0f;
   }
   bubblesStep(dt);
-  if (!singleBetta) {
+  if (aquascape) {
     crittersStep(dt);
     visitorsStep(dt);
     stepSim(sim, dt);
