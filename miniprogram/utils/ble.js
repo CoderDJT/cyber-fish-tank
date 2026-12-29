@@ -24,6 +24,7 @@ class AquariumBle {
     this.canScanWifi = false
     this.canReadCurrentWifi = false
     this.canSetDisplay = false
+    this.canSchedule = false
     this.pending = null
     this.valueListener = (event) => {
       if (this.pending && event.deviceId === this.deviceId &&
@@ -38,6 +39,7 @@ class AquariumBle {
         this.canScanWifi = false
         this.canReadCurrentWifi = false
         this.canSetDisplay = false
+        this.canSchedule = false
         if (this.pending) this.pending.complete(new Error('蓝牙连接已断开'))
         onDisconnect()
       }
@@ -109,6 +111,7 @@ class AquariumBle {
       this.canScanWifi = characteristics.some(item => sameUuid(item.uuid, protocol.wifiScan))
       this.canReadCurrentWifi = characteristics.some(item => sameUuid(item.uuid, protocol.wifiCurrent))
       this.canSetDisplay = characteristics.some(item => sameUuid(item.uuid, protocol.display))
+      this.canSchedule = characteristics.some(item => sameUuid(item.uuid, protocol.schedule))
       const end = Date.now() + (reconnect ? 12000 : 35000)
       for (;;) {
         try {
@@ -131,6 +134,7 @@ class AquariumBle {
     this.canScanWifi = false
     this.canReadCurrentWifi = false
     this.canSetDisplay = false
+    this.canSchedule = false
     if (this.pending) this.pending.complete(new Error('蓝牙连接已关闭'))
     if (deviceId) await api('closeBLEConnection', { deviceId }).catch(() => {})
   }
@@ -169,6 +173,10 @@ class AquariumBle {
 
   async getDisplay() {
     return protocol.decodeDisplay(await this.read(protocol.display))
+  }
+
+  async getSchedule() {
+    return protocol.decodeSchedule(await this.read(protocol.schedule))
   }
 
   write(value) {

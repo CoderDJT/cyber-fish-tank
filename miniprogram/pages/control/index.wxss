@@ -34,3 +34,7 @@ button::after { border: 0; }
 .duration { text-align: center; width: 112rpx; height: 62rpx; }
 .arrow { width: 62rpx; padding: 0; color: #185940; background: #edf5f0; }
 .credit { margin-top: 20rpx; }
+.schedule-heading { margin-bottom: 22rpx; }
+.schedule-heading .card-title { margin: 0; }
+.schedule-times picker { flex: 1; padding: 20rpx 24rpx; background: #f3f7f4; border-radius: 16rpx; }
+.schedule-time { display: flex; align-items: center; justify-content: space-between; margin-top: 6rpx; font-size: 46rpx; font-weight: 600; color: #185940; }

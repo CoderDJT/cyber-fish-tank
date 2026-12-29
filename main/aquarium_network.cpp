@@ -40,7 +40,6 @@ namespace {
 constexpr char tag[] = "aq-network";
 constexpr char nvsNamespace[] = "aqnet";
 constexpr char profilesKey[] = "wifi_profiles";
-constexpr int64_t firstValidTime = 1704067200;
 constexpr uint8_t protocolVersion = 1;
 constexpr unsigned packetLimit = 20;
 constexpr unsigned maxNetworks = 16;
@@ -405,6 +404,7 @@ const ble_uuid128_t locationUuid = AQ_UUID(4);
 const ble_uuid128_t wifiScanUuid = AQ_UUID(5);
 const ble_uuid128_t currentWifiUuid = AQ_UUID(6);
 const ble_uuid128_t displayUuid = AQ_UUID(7);
+const ble_uuid128_t scheduleUuid = AQ_UUID(8);
 #undef AQ_UUID
 
 enum Result : uint8_t { Ok, Invalid, SaveFailed, Unavailable, ProfileNotFound };
@@ -541,6 +541,13 @@ Result configure(const uint8_t* data, unsigned length) {
       portEXIT_CRITICAL(&stateLock);
       return Ok;
     }
+    case 20: {
+      if (length != 6) return Invalid;
+      const PowerSchedule schedule{1, data[1], static_cast<uint16_t>(readLE(data + 2, 2)),
+                                   static_cast<uint16_t>(readLE(data + 4, 2))};
+      if (!validSchedule(schedule)) return Invalid;
+      return savePowerSchedule(schedule) ? Ok : SaveFailed;
+    }
     default: return Invalid;
   }
 }
@@ -618,6 +625,12 @@ int accessCharacteristic(uint16_t connection, uint16_t, ble_gatt_access_ctxt* co
     out[1] = current.display.face;
     out[2] = current.display.inset;
     length = 3;
+  } else if (ble_uuid_cmp(context->chr->uuid, &scheduleUuid.u) == 0) {
+    out[1] = current.schedule.enabled;
+    writeLE(out + 2, current.schedule.on, 2);
+    writeLE(out + 4, current.schedule.off, 2);
+    out[6] = std::time(nullptr) >= firstValidTime;
+    length = 7;
   } else {
     out[1] = lastResult;
     out[2] = static_cast<uint8_t>(current.wifi);
@@ -649,6 +662,7 @@ const ble_gatt_chr_def characteristics[] = {
   characteristic(wifiScanUuid, securedRead),
   characteristic(currentWifiUuid, securedRead),
   characteristic(displayUuid, securedRead),
+  characteristic(scheduleUuid, securedRead),
   {},
 };
 const ble_gatt_svc_def services[] = {
@@ -778,7 +792,17 @@ bool requestAquariumWifiScan() {
   return true;
 }
 
+bool savePowerSchedule(const PowerSchedule& schedule) {
+  if (!validSchedule(schedule) || !saveBlob("schedule", schedule)) return false;
+  portENTER_CRITICAL(&stateLock);
+  state.schedule = schedule;
+  portEXIT_CRITICAL(&stateLock);
+  return true;
+}
+
 void startAquariumNetwork() {
+  PowerSchedule schedule{};
+  if (loadBlob("schedule", schedule) && validSchedule(schedule)) state.schedule = schedule;
   DisplaySettings display{};
   if (loadBlob("display", display) && validDisplay(display)) state.display = display;
   Settings saved{};

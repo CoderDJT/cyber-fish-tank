@@ -30,6 +30,7 @@ Page({
     wifiSaved: false, wifiSelectedConnected: false, wifiUpdatePassword: false,
     sceneChoices: allScenes, scenes: [], mode: 0,
     canSetDisplay: false, faces: ['自动切换', '星轨霓虹', '落日飞驰', '深海指针', '透明时钟'], face: 0, inset: 2,
+    schedule: null, scheduleDirty: false,
     regions, region: 0, cityNames: groups[0].map(city => city.name), cityIndex: 1, city: 1,
     latitude: cities[1].latitude, longitude: cities[1].longitude, utcMinutes: '480'
   },
@@ -182,11 +183,12 @@ Page({
   },
 
   async openTank(deviceId, reconnect = false) {
-    let state, location, display
+    let state, location, display, schedule = null
     try {
       state = await this.ble.connect(deviceId, { reconnect })
       location = await this.ble.getLocation()
       if (this.ble.canSetDisplay) display = await this.ble.getDisplay()
+      if (this.ble.canSchedule) schedule = await this.ble.getSchedule()
     } catch (error) {
       await this.ble.disconnect()
       throw error
@@ -208,7 +210,7 @@ Page({
     const city = cities[location.city] || cities[0]
     this.setData({
       connected: true, hasLastTank: true, hint: '', ...this.citySelection(city),
-      canSetDisplay: !!display, ...display,
+      canSetDisplay: !!display, ...display, schedule, scheduleDirty: false,
       latitude: String(location.latitude), longitude: String(location.longitude),
       utcMinutes: String(location.utcMinutes),
       wifiSearch: this.ble.canScanWifi, wifiManual: !this.ble.canScanWifi,
@@ -238,7 +240,31 @@ Page({
   },
 
   refresh() {
-    return this.run(() => this.ble.canScanWifi ? this.loadNetworks() : this.refreshWifiStatus())
+    return this.run(async () => {
+      if (this.ble.canSchedule && !this.data.scheduleDirty) this.setData({ schedule: await this.ble.getSchedule() })
+      if (this.ble.canScanWifi) await this.loadNetworks()
+      else await this.refreshWifiStatus()
+    })
+  },
+
+  editSchedule(event) {
+    const field = event.currentTarget.dataset.field
+    const schedule = { ...this.data.schedule, [field]: event.detail.value }
+    this.setData({ schedule, scheduleDirty: true })
+  },
+
+  saveSchedule() {
+    return this.run(async () => {
+      const { enabled, on, off } = this.data.schedule
+      const packet = protocol.encodeSchedule(enabled, on, off)
+      this.wifiStatus(await this.ble.submit([packet]))
+      const schedule = await this.ble.getSchedule()
+      if (schedule.enabled !== enabled || schedule.on !== on || schedule.off !== off) {
+        throw new Error('定时设置与设备不一致，请重新保存')
+      }
+      this.setData({ schedule, scheduleDirty: false })
+      wx.showToast({ title: enabled ? '定时已保存' : '定时已关闭', icon: 'success' })
+    })
   },
 
   input(event) {

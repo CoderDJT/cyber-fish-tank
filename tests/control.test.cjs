@@ -87,3 +87,48 @@ test('saved Wi-Fi reuse sends the SSID and security flag only', () => {
     ])
   }
 })
+
+test('daily times use local minutes and reject invalid or ambiguous schedules', () => {
+  assert.deepEqual([...new Uint8Array(protocol.encodeSchedule(true, '23:59', '00:00'))],
+    [20, 1, 159, 5, 0, 0])
+  for (const time of ['24:00', '12:60', '8:05', '08:00', '']) {
+    assert.throws(() => protocol.encodeSchedule(true, time, '08:00'))
+  }
+  assert.throws(() => protocol.decodeSchedule(Uint8Array.of(1, 1, 0, 0, 160, 5, 1).buffer))
+  assert.throws(() => protocol.decodeSchedule(new ArrayBuffer(6)))
+})
+
+test('a saved overnight schedule is read back from the tank and can be disabled', async () => {
+  const ui = control()
+  let saved = { enabled: true, on: '22:00', off: '06:00', synced: true }
+  ui.ble = {
+    deviceId: 'tank', canSchedule: true,
+    async connect() { return { scenes: [{ id: 4, seconds: 15 }], mode: 4, wifi: 2 } },
+    async getLocation() { return { city: 1 } },
+    async getSchedule() { return saved },
+    async submit([packet]) {
+      const [cmd, ...fields] = new Uint8Array(packet)
+      assert.equal(cmd, 20)
+      saved = protocol.decodeSchedule(Uint8Array.of(1, ...fields, 1).buffer)
+      return { mode: 4, wifi: 2 }
+    }
+  }
+  ui.lastTank = 'tank'
+  global.wx = { showToast() {} }
+  try {
+    await ui.openTank('tank')
+    assert.deepEqual(ui.data.schedule, saved)
+    ui.editSchedule({ currentTarget: { dataset: { field: 'off' } }, detail: { value: '06:30' } })
+    assert.equal(ui.data.scheduleDirty, true)
+    await ui.saveSchedule()
+    assert.equal(saved.off, '06:30')
+    assert.equal(ui.data.scheduleDirty, false)
+    ui.editSchedule({ currentTarget: { dataset: { field: 'enabled' } }, detail: { value: false } })
+    await ui.saveSchedule()
+    assert.equal(saved.enabled, false)
+    assert.equal(saved.on, '22:00')
+    assert.equal(saved.off, '06:30')
+  } finally {
+    delete global.wx
+  }
+})

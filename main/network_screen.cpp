@@ -48,7 +48,7 @@ const char* wifiMessage(WifiState state) {
 void clockScreen(const NetworkSnapshot& state, uint64_t elapsedMs) {
   timeval now{};
   gettimeofday(&now, nullptr);
-  if (now.tv_sec < 1704067200) {
+  if (now.tv_sec < firstValidTime) {
     centered("等待校时", 48, &fonts::efontCN_24, aqua);
     centered("--:--", 107, &fonts::DejaVu56, TFT_WHITE);
     centered(wifiMessage(state.wifi), 172, &fonts::efontCN_16, subdued);

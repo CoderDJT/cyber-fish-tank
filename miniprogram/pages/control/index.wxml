@@ -36,6 +36,26 @@
     <button wx:if="{{wifiManual || (wifiIndex >= 0 && (!wifiSelectedConnected || wifiUpdatePassword))}}" class="primary" disabled="{{busy}}" bindtap="provision">{{wifiSaved && !wifiUpdatePassword ? '连接已保存网络' : '连接 Wi-Fi'}}</button>
   </view>
 
+  <view class="card" wx:if="{{connected && schedule}}">
+    <view class="row timezone schedule-heading">
+      <view class="card-title">定时开关机</view>
+      <switch color="#176345" checked="{{schedule.enabled}}" disabled="{{busy}}" data-field="enabled" bindchange="editSchedule" />
+    </view>
+    <view class="row schedule-times">
+      <picker mode="time" value="{{schedule.on}}" disabled="{{busy}}" data-field="on" bindchange="editSchedule">
+        <view class="unit">每天开机</view>
+        <view class="schedule-time">{{schedule.on}} <text class="chevron">›</text></view>
+      </picker>
+      <picker mode="time" value="{{schedule.off}}" disabled="{{busy}}" data-field="off" bindchange="editSchedule">
+        <view class="unit">{{schedule.on > schedule.off ? '次日关机' : '当天关机'}}</view>
+        <view class="schedule-time">{{schedule.off}} <text class="chevron">›</text></view>
+      </picker>
+    </view>
+    <view class="credit">{{schedule.enabled ? '按鱼缸时区每天重复，关机后仍可连接蓝牙。' : '定时关闭时，屏幕保持常亮。'}}</view>
+    <view class="credit" wx:if="{{schedule.enabled && !schedule.synced}}">等待鱼缸联网校时，校时前保持亮屏。</view>
+    <button wx:if="{{scheduleDirty}}" class="primary" disabled="{{busy}}" bindtap="saveSchedule">保存定时</button>
+  </view>
+
   <view class="card" wx:if="{{connected}}">
     <view class="card-title">显示画面</view>
     <view class="chips">

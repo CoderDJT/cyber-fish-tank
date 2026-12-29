@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene_rotation.h"
+#include "power_schedule.h"
 #include "weather_forecast.h"
 #include <cstdint>
 
@@ -28,8 +29,10 @@ struct NetworkSnapshot {
   DisplayMode requestedView;
   int32_t pairingCode;
   DisplaySettings display;
+  PowerSchedule schedule{};
 };
 
 void startAquariumNetwork();
 NetworkSnapshot aquariumNetworkSnapshot();
 bool requestAquariumWifiScan();
+bool savePowerSchedule(const PowerSchedule& schedule);

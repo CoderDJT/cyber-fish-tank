@@ -5,6 +5,38 @@ const location = '7FAB1004-7B15-47E2-A563-2939E2B51A40'
 const wifiScan = '7FAB1005-7B15-47E2-A563-2939E2B51A40'
 const wifiCurrent = '7FAB1006-7B15-47E2-A563-2939E2B51A40'
 const display = '7FAB1007-7B15-47E2-A563-2939E2B51A40'
+const schedule = '7FAB1008-7B15-47E2-A563-2939E2B51A40'
+
+function minutes(time) {
+  if (typeof time !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new Error('请设置有效的开关机时间')
+  return Number(time.slice(0, 2)) * 60 + Number(time.slice(3))
+}
+
+function encodeSchedule(enabled, on, off) {
+  if (typeof enabled !== 'boolean') throw new Error('定时开关状态无效')
+  const start = minutes(on)
+  const end = minutes(off)
+  if (start === end) throw new Error('开机和关机时间不能相同')
+  const packet = new DataView(new ArrayBuffer(6))
+  packet.setUint8(0, 20)
+  packet.setUint8(1, Number(enabled))
+  packet.setUint16(2, start, true)
+  packet.setUint16(4, end, true)
+  return packet.buffer
+}
+
+function decodeSchedule(buffer) {
+  const view = new DataView(buffer)
+  if (view.byteLength !== 7 || view.getUint8(0) !== 1 || view.getUint8(1) > 1 || view.getUint8(6) > 1) {
+    throw new Error('定时设置数据无效')
+  }
+  const start = view.getUint16(2, true)
+  const end = view.getUint16(4, true)
+  if (start >= 1440 || end >= 1440 || start === end) throw new Error('定时设置时间无效')
+  const pad = n => String(n).padStart(2, '0')
+  const format = n => pad(Math.floor(n / 60)) + ':' + pad(n % 60)
+  return { enabled: !!view.getUint8(1), on: format(start), off: format(end), synced: !!view.getUint8(6) }
+}
 
 function encodeDisplay(face, inset) {
   if (!Number.isInteger(face) || face < 0 || face > 4 ||
@@ -156,5 +188,6 @@ function decodeLocation(buffer) {
 
 module.exports = {
   service, command, status, location, wifiScan, wifiCurrent, wifiPackets, decodeWifiScan, decodeCurrentWifi, wifiNetworkName,
-  encodePlaylist, encodeView, encodeLocation, decodeStatus, decodeLocation, display, encodeDisplay, decodeDisplay
+  encodePlaylist, encodeView, encodeLocation, decodeStatus, decodeLocation, display, encodeDisplay, decodeDisplay,
+  schedule, encodeSchedule, decodeSchedule
 }

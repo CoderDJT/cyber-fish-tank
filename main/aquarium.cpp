@@ -20,6 +20,7 @@
 #if CONFIG_AQUARIUM_NETWORK
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include "esp_attr.h"
 #include "aquarium_network.h"
 #include "clock_faces.h"
@@ -153,8 +154,49 @@ Aquascape:
  VIEW GLASS     preview the transparent clock (Wi-Fi firmware)
  VIEW WEATHER   local weather (Wi-Fi firmware)
  VIEW           show current view
+ SCHEDULE       show daily screen times and current state (Wi-Fi firmware)
+ SCHEDULE ON 08:00 23:00  set daily on and off times, or SCHEDULE OFF to disable
 )", stdout);
 }
+
+#if CONFIG_AQUARIUM_NETWORK
+static bool parseMinute(const char* text, uint16_t& result) {
+  if (std::strlen(text) != 5 || text[2] != ':') return false;
+  for (int i : {0, 1, 3, 4}) if (text[i] < '0' || text[i] > '9') return false;
+  const int hour = 10 * (text[0] - '0') + text[1] - '0';
+  const int minute = 10 * (text[3] - '0') + text[4] - '0';
+  if (hour >= 24 || minute >= 60) return false;
+  result = hour * 60 + minute;
+  return true;
+}
+
+static void scheduleCommand(int count, char** args) {
+  const auto network = aquariumNetworkSnapshot();
+  auto schedule = network.schedule;
+  if (count != 1) {
+    const bool disable = !strcasecmp(args[1], "OFF");
+    const bool enable = !strcasecmp(args[1], "ON");
+    const bool times = count == 4 && parseMinute(args[2], schedule.on) &&
+                       parseMinute(args[3], schedule.off) && validSchedule(schedule);
+    if (!(disable && count == 2) && !((disable || enable) && times)) {
+      std::puts("ERROR: SCHEDULE ON HH:MM HH:MM or SCHEDULE OFF");
+      return;
+    }
+    schedule.enabled = enable;
+    if (!savePowerSchedule(schedule)) {
+      std::puts("ERROR: could not save schedule");
+      return;
+    }
+  }
+  const auto now = std::time(nullptr);
+  const int local = now >= firstValidTime ? int((now + network.location.utcMinutes * 60) % 86400) : 0;
+  std::printf("SCHEDULE %s %02d:%02d %02d:%02d LOCAL %02d:%02d:%02d %s\n",
+              schedule.enabled ? "ON" : "OFF", schedule.on / 60, schedule.on % 60,
+              schedule.off / 60, schedule.off % 60, local / 3600, local / 60 % 60, local % 60,
+              now < firstValidTime ? "UNSYNCED" :
+              screenAwake(schedule, now, network.location.utcMinutes, network.pairingCode >= 0) ? "AWAKE" : "ASLEEP");
+}
+#endif
 
 #if FB_DUMP
 // REC <n>: the next n frames go out over serial as they are drawn, and the
@@ -231,6 +273,8 @@ static void runCommand(char* line) {
     std::puts(viewName(sceneAt(mode, nowMs - modeSinceMs)));
 #endif
 #if CONFIG_AQUARIUM_NETWORK
+  } else if (!strcasecmp(tok[0], "SCHEDULE")) {
+    scheduleCommand(n, tok);
   } else if (!strcasecmp(tok[0], "WIFI") && n == 2 && !strcasecmp(tok[1], "SCAN")) {
     std::puts(requestAquariumWifiScan() ? "WIFI SCAN STARTED" : "WIFI SCAN UNAVAILABLE");
 #endif
@@ -465,6 +509,28 @@ static void setup() {
 #endif
 }
 
+#if CONFIG_AQUARIUM_NETWORK
+static void setScreenPower(bool awake) {
+  // The pusher owns the SPI bus until the final DMA transfer has completed.
+  xSemaphoreTake(semDone, portMAX_DELAY);
+  // With a permanently lit BLK pin keep driving black pixels during standby.
+  if (!awake) tft.fillScreen(0);
+#if CONFIG_AQUARIUM_TFT_BL >= 0
+  if (!awake) {
+    ESP_ERROR_CHECK(gpio_set_level(static_cast<gpio_num_t>(CONFIG_AQUARIUM_TFT_BL), 0));
+    tft.sleep();
+    vTaskDelay(pdMS_TO_TICKS(120));
+  } else {
+    tft.wakeup();
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ESP_ERROR_CHECK(gpio_set_level(static_cast<gpio_num_t>(CONFIG_AQUARIUM_TFT_BL), 1));
+  }
+#endif
+  xSemaphoreGive(semDone);
+  std::puts(awake ? "SCREEN AWAKE" : "SCREEN ASLEEP");
+}
+#endif
+
 static void loop() {
   static uint32_t last = micros();
   static uint32_t fpsT = millis();
@@ -498,6 +564,20 @@ static void loop() {
   const uint64_t clipElapsedMs = scene.elapsedMs;
   const bool card = network.pairingCode >= 0 || view == DisplayMode::Clock || view == DisplayMode::Weather;
   static DisplayMode lastCard = DisplayMode::Auto;
+  static bool awake = true;
+  const bool requested = !network.schedule.enabled ||
+      screenAwake(network.schedule, std::time(nullptr), network.location.utcMinutes, network.pairingCode >= 0);
+  if (requested != awake) {
+    setScreenPower(requested);
+    awake = requested;
+    lastBettaFrame = -1;
+    lastCard = DisplayMode::Auto;
+  }
+  if (!awake) {
+    pollConsole();
+    vTaskDelay(pdMS_TO_TICKS(200));
+    return;
+  }
   static int32_t lastPin = -1;
   const int inset = network.display.inset;
   const bool clock = view == DisplayMode::Clock && network.pairingCode < 0;
