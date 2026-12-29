@@ -6,8 +6,8 @@ from struct import pack
 
 from PIL import Image
 
-WIDTH, HEIGHT = 216, 168
-LEFT, TOP = 12, 36
+WIDTH, HEIGHT = 240, 192
+LEFT, TOP = (240 - WIDTH) // 2, (240 - HEIGHT) // 2
 FPS = 30
 FRAME_BYTES = WIDTH * HEIGHT * 3
 PIXELS = WIDTH * HEIGHT

@@ -22,6 +22,7 @@
 #include <cstring>
 #include "esp_attr.h"
 #include "aquarium_network.h"
+#include "clock_faces.h"
 #include "network_screen.h"
 #endif
 
@@ -30,6 +31,9 @@ extern uint32_t tRestore[2], tSeg[2], tExtra[2];
 static LGFX tft;
 static Sim  sim;
 static DisplayMode mode = DisplayMode::Auto;
+#if CONFIG_AQUARIUM_NETWORK
+static bool previewGlass = false;
+#endif
 static uint64_t modeSinceMs = 0;
 
 static uint64_t monotonicMs() {
@@ -145,6 +149,9 @@ Aquascape:
  VIEW PLANTED   well-lit planted freshwater tank
  VIEW PRISM     dark driftwood tank for the beam-splitter
  VIEW BETTA     single betta on a black screen
+ VIEW CLOCK     selected clock face (Wi-Fi firmware)
+ VIEW GLASS     preview the transparent clock (Wi-Fi firmware)
+ VIEW WEATHER   local weather (Wi-Fi firmware)
  VIEW           show current view
 )", stdout);
 }
@@ -203,20 +210,23 @@ static void runCommand(char* line) {
       else if (!strcasecmp(tok[1], "PRISM")) mode = DisplayMode::Prism;
       else if (!strcasecmp(tok[1], "BETTA")) mode = DisplayMode::Betta;
 #if CONFIG_AQUARIUM_NETWORK
-      else if (!strcasecmp(tok[1], "CLOCK")) mode = DisplayMode::Clock;
+      else if (!strcasecmp(tok[1], "CLOCK") || !strcasecmp(tok[1], "GLASS")) mode = DisplayMode::Clock;
       else if (!strcasecmp(tok[1], "WEATHER")) mode = DisplayMode::Weather;
 #endif
       else if (!strcasecmp(tok[1], "AUTO")) mode = DisplayMode::Auto;
-      else { std::puts("ERROR: VIEW [AUTO|PLANTED|PRISM|BETTA]"); return; }
+      else { std::puts("ERROR: unknown view (HELP)"); return; }
+#if CONFIG_AQUARIUM_NETWORK
+      previewGlass = !strcasecmp(tok[1], "GLASS");
+#endif
       modeSinceMs = nowMs;
     } else if (n != 1) {
-      std::puts("ERROR: VIEW [AUTO|PLANTED|PRISM|BETTA]");
+      std::puts("ERROR: VIEW accepts one mode (HELP)");
       return;
     }
     if (mode == DisplayMode::Auto) std::fputs("VIEW AUTO -> ", stdout);
     else std::fputs("VIEW ", stdout);
 #if CONFIG_AQUARIUM_NETWORK
-    std::puts(viewName(sceneAt(aquariumNetworkSnapshot().playlist, mode, nowMs - modeSinceMs).view));
+    std::puts(previewGlass ? "GLASS" : viewName(sceneAt(aquariumNetworkSnapshot().playlist, mode, nowMs - modeSinceMs).view));
 #else
     std::puts(viewName(sceneAt(mode, nowMs - modeSinceMs)));
 #endif
@@ -372,25 +382,19 @@ static void pusher(void*) {
   }
 }
 
-// --- prism mask: keep the outer 10 px black ---------------------------------
-// The 1.54" panel lights 27.72 mm across; the beam-splitter cube is 25.4 mm.
-// The 1.16 mm rim that sticks out past the glass is watched directly, and a lit
-// border around the cube is what gives the trick away. Forcing those rows and
-// columns to black keeps every lit pixel inside the prism footprint - 220x220
-// instead of 240x240 - at the cost of one memset pass over the border.
-static const int MASK_INSET = 10;    // (240 - 220) / 2
-
-static void maskBorder() {
+// A 25.4 mm cube may need up to 10 pixels of masking on a 27.72 mm panel.
+static void maskBorder(int inset) {
+  if (!inset) return;
   const size_t rowBytes = (size_t)FB_W * sizeof(uint16_t);
-  for (int y = 0; y < MASK_INSET; y++)
+  for (int y = 0; y < inset; y++)
     memset(FB + (size_t)y * FB_W, 0, rowBytes);
-  for (int y = FB_H - MASK_INSET; y < FB_H; y++)
+  for (int y = FB_H - inset; y < FB_H; y++)
     memset(FB + (size_t)y * FB_W, 0, rowBytes);
-  const size_t sideBytes = (size_t)MASK_INSET * sizeof(uint16_t);
-  for (int y = MASK_INSET; y < FB_H - MASK_INSET; y++) {
+  const size_t sideBytes = (size_t)inset * sizeof(uint16_t);
+  for (int y = inset; y < FB_H - inset; y++) {
     uint16_t* r = FB + (size_t)y * FB_W;
     memset(r, 0, sideBytes);
-    memset(r + FB_W - MASK_INSET, 0, sideBytes);
+    memset(r + FB_W - inset, 0, sideBytes);
   }
 }
 
@@ -472,8 +476,9 @@ static void loop() {
 #if CONFIG_AQUARIUM_NETWORK
   static uint32_t playlistRevision = 0;
   static uint32_t viewRevision = 0;
-  const auto network = aquariumNetworkSnapshot();
+  auto network = aquariumNetworkSnapshot();
   if (network.viewRevision != viewRevision) {
+    previewGlass = false;
     viewRevision = network.viewRevision;
     mode = network.requestedView;
     modeSinceMs = nowMs;
@@ -482,22 +487,36 @@ static void loop() {
     playlistRevision = network.playlistRevision;
     if (mode == DisplayMode::Auto) modeSinceMs = nowMs;
   }
+  static uint8_t lastFace = 0;
+  if (network.display.face != lastFace) {
+    lastFace = network.display.face;
+    previewGlass = false;
+  }
+  if (previewGlass) network.display.face = static_cast<uint8_t>(ClockFace::Glass);
   const auto scene = sceneAt(network.playlist, mode, nowMs - modeSinceMs);
   const DisplayMode view = scene.view;
   const uint64_t clipElapsedMs = scene.elapsedMs;
   const bool card = network.pairingCode >= 0 || view == DisplayMode::Clock || view == DisplayMode::Weather;
   static DisplayMode lastCard = DisplayMode::Auto;
   static int32_t lastPin = -1;
-  static uint64_t lastCardSecond = 0;
-  if (card && lastCard == view && lastPin == network.pairingCode && lastCardSecond == nowMs / 1000) {
+  const int inset = network.display.inset;
+  const bool clock = view == DisplayMode::Clock && network.pairingCode < 0;
+  const uint64_t cardTick = nowMs / (clock ? 80 : 1000);
+  static uint64_t lastCardTick = 0;
+  static int lastInset = -1;
+  const bool resized = lastInset != inset;
+  lastInset = inset;
+  if (card && !resized && lastCard == view && lastPin == network.pairingCode && lastCardTick == cardTick) {
     pollConsole();
     vTaskDelay(1);
     return;
   }
   lastCard = card ? view : DisplayMode::Auto;
   lastPin = network.pairingCode;
-  lastCardSecond = nowMs / 1000;
+  lastCardTick = cardTick;
 #else
+  constexpr int inset = 2;
+  constexpr bool resized = false;
   const uint64_t elapsedMs = nowMs - modeSinceMs;
   const DisplayMode view = sceneAt(mode, elapsedMs);
   const uint64_t clipElapsedMs = mode == DisplayMode::Auto ? elapsedMs % sceneDurationMs : elapsedMs;
@@ -506,7 +525,7 @@ static void loop() {
   const bool singleBetta = !card && view == DisplayMode::Betta;
   const bool aquascape = !card && !singleBetta;
   const int bettaFrame = singleBetta ? bettaFrameAt(clipElapsedMs) : -1;
-  if (singleBetta && bettaFrame == lastBettaFrame) {
+  if (singleBetta && !resized && bettaFrame == lastBettaFrame) {
     // Hold the current frame until the clip clock advances. Sending the same
     // image twice would occupy the bus when the next image becomes due.
     pollConsole();
@@ -560,7 +579,8 @@ static void loop() {
 
 #if CONFIG_AQUARIUM_NETWORK
   if (card) {
-    drawNetworkScreen(view, network);
+    // Continue the clock cycle across short visits without retiming the fish.
+    drawNetworkScreen(view, network, scene.previousVisitsMs + clipElapsedMs);
   } else
 #endif
   if (singleBetta) {
@@ -576,7 +596,7 @@ static void loop() {
     fadeSecret(0, SCR_H);
     drawSecret(0, SCR_H);
   }
-  maskBorder();                                // nothing lit outside the prism
+  maskBorder(inset);
   uint32_t m3 = micros();
 #if FB_DUMP
   if (recLeft > 0) {                          // the frame as it goes to the panel

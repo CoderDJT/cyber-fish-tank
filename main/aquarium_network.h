@@ -13,6 +13,11 @@ struct WeatherLocation {
   uint8_t city;
 };
 
+struct DisplaySettings {
+  uint8_t face;   // 0 cycles, otherwise a ClockFace ID
+  uint8_t inset;  // pixels masked on each side
+};
+
 struct NetworkSnapshot {
   Playlist playlist;
   WeatherLocation location;
@@ -22,6 +27,7 @@ struct NetworkSnapshot {
   uint32_t viewRevision;
   DisplayMode requestedView;
   int32_t pairingCode;
+  DisplaySettings display;
 };
 
 void startAquariumNetwork();

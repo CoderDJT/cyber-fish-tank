@@ -13,9 +13,7 @@
 // --- tank framebuffer geometry ---------------------------------------------
 // The whole panel is the tank: a black backdrop with the fish composited over
 // it, so the framebuffer covers all 240x240 and is pushed as one image.
-// The square panel is what the beam-splitter cube wants: a 240x240 image maps
-// onto a 25.4 mm cube, and the 10 px border left black (see maskBorder() in the
-// sketch) is what the prism's rim sits on, so no lit edge leaks around it.
+// The final mask is adjustable to match the prism footprint.
 static const int SCR_W = 240;
 static const int SCR_H = 240;
 static const int FB_W = SCR_W;

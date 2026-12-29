@@ -5,13 +5,25 @@ const api = (name, args = {}) => new Promise((resolve, reject) => {
 })
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
-const sameUuid = (a, b) => String(a).toUpperCase() === String(b).toUpperCase()
+const uuidKey = value => String(value).replace(/-/g, '').toUpperCase()
+const sameUuid = (a, b) => uuidKey(a) === uuidKey(b)
+const tankNames = new Set(['cybertank wifi', 'cybertank', 'cybertk'])
+
+function isTank(device) {
+  return device?.deviceId && (
+    [device.localName, device.name].some(name => tankNames.has(String(name || '').trim().toLowerCase())) ||
+    (device.advertisServiceUUIDs || []).some(uuid => sameUuid(uuid, protocol.service))
+  )
+}
 
 class AquariumBle {
   constructor(onDisconnect) {
+    this.closed = false
     this.deviceId = null
     this.serviceId = null
     this.canScanWifi = false
+    this.canReadCurrentWifi = false
+    this.canSetDisplay = false
     this.pending = null
     this.valueListener = (event) => {
       if (this.pending && event.deviceId === this.deviceId &&
@@ -24,6 +36,8 @@ class AquariumBle {
         this.deviceId = null
         this.serviceId = null
         this.canScanWifi = false
+        this.canReadCurrentWifi = false
+        this.canSetDisplay = false
         if (this.pending) this.pending.complete(new Error('蓝牙连接已断开'))
         onDisconnect()
       }
@@ -32,14 +46,32 @@ class AquariumBle {
     wx.onBLEConnectionStateChange(this.connectionListener)
   }
 
-  async scan(onDevice) {
+  async scan(onDevice, lastTank) {
     await api('openBluetoothAdapter', { mode: 'central' })
     await this.stopScan()
-    this.deviceListener = ({ devices }) => {
-      devices.forEach(onDevice)
+    if (this.closed) return
+    const listener = ({ devices }) => {
+      for (const device of devices || []) {
+        if (isTank(device)) onDevice(device)
+      }
     }
-    wx.onBluetoothDeviceFound(this.deviceListener)
-    await api('startBluetoothDevicesDiscovery', { services: [protocol.service] })
+    this.deviceListener = listener
+    wx.onBluetoothDeviceFound(listener)
+    try {
+      // Some phones report the name without the service UUID, or vice versa.
+      // Match either advertisement field after discovery.
+      await api('startBluetoothDevicesDiscovery', { allowDuplicatesKey: true, interval: 350 })
+    } catch (error) {
+      await this.stopScan()
+      throw error
+    }
+    // An already connected device may not advertise until it disconnects.
+    api('getConnectedBluetoothDevices', { services: [protocol.service] }).then(({ devices }) => {
+      if (this.deviceListener !== listener) return
+      for (const device of devices || []) {
+        if (isTank(device) || (lastTank && device.deviceId === lastTank)) onDevice(device)
+      }
+    }).catch(() => {})
   }
 
   async stopScan() {
@@ -49,10 +81,21 @@ class AquariumBle {
     await api('stopBluetoothDevicesDiscovery').catch(() => {})
   }
 
-  async connect(deviceId) {
+  async connect(deviceId, { reconnect = false } = {}) {
+    await api('openBluetoothAdapter', { mode: 'central' })
     await this.stopScan()
     await this.disconnect()
-    await api('createBLEConnection', { deviceId, timeout: 10000 })
+    if (this.closed) throw new Error('蓝牙页面已关闭')
+    try {
+      await api('createBLEConnection', { deviceId, timeout: reconnect ? 6500 : 10000 })
+    } catch (error) {
+      // WeChat may keep the existing link while reopening a mini program.
+      if (!/already connect/i.test(error.errMsg || '')) throw error
+    }
+    if (this.closed) {
+      await api('closeBLEConnection', { deviceId }).catch(() => {})
+      throw new Error('蓝牙页面已关闭')
+    }
     this.deviceId = deviceId
     try {
       const { services } = await api('getBLEDeviceServices', { deviceId })
@@ -64,7 +107,9 @@ class AquariumBle {
         throw new Error('设备的蓝牙服务版本不匹配')
       }
       this.canScanWifi = characteristics.some(item => sameUuid(item.uuid, protocol.wifiScan))
-      const end = Date.now() + 35000
+      this.canReadCurrentWifi = characteristics.some(item => sameUuid(item.uuid, protocol.wifiCurrent))
+      this.canSetDisplay = characteristics.some(item => sameUuid(item.uuid, protocol.display))
+      const end = Date.now() + (reconnect ? 12000 : 35000)
       for (;;) {
         try {
           return await this.getStatus()
@@ -84,6 +129,8 @@ class AquariumBle {
     this.deviceId = null
     this.serviceId = null
     this.canScanWifi = false
+    this.canReadCurrentWifi = false
+    this.canSetDisplay = false
     if (this.pending) this.pending.complete(new Error('蓝牙连接已关闭'))
     if (deviceId) await api('closeBLEConnection', { deviceId }).catch(() => {})
   }
@@ -120,22 +167,27 @@ class AquariumBle {
     return protocol.decodeLocation(await this.read(protocol.location))
   }
 
+  async getDisplay() {
+    return protocol.decodeDisplay(await this.read(protocol.display))
+  }
+
   write(value) {
     return api('writeBLECharacteristicValue', { ...this.args(protocol.command), value, writeType: 'write' })
   }
 
   async scanNetworks() {
     if (!this.canScanWifi) throw new Error('此固件支持手动填写 Wi-Fi')
-    await this.submit([Uint8Array.of(4).buffer])
+    const scan = this.canReadCurrentWifi ? [4, 1] : [4]
+    await this.submit([Uint8Array.from(scan).buffer])
     const deadline = Date.now() + 35000
-    let scan = protocol.decodeWifiScan(await this.read(protocol.wifiScan))
-    while (scan.state === 1 && Date.now() < deadline) {
+    let results = protocol.decodeWifiScan(await this.read(protocol.wifiScan))
+    while (results.state === 1 && Date.now() < deadline) {
       await delay(500)
-      scan = protocol.decodeWifiScan(await this.read(protocol.wifiScan))
+      results = protocol.decodeWifiScan(await this.read(protocol.wifiScan))
     }
-    if (scan.state !== 2) throw new Error('Wi-Fi 搜索未完成，请重试或手动填写')
+    if (results.state !== 2) throw new Error('Wi-Fi 搜索未完成，请重试或手动填写')
     const networks = []
-    for (let index = 0; index < scan.count; index++) {
+    for (let index = 0; index < results.count; index++) {
       let ssid
       let accessPoint
       for (let offset = 0; !ssid || offset < ssid.length;) {
@@ -146,7 +198,7 @@ class AquariumBle {
         }
         if (!ssid) {
           ssid = new Uint8Array(part.length)
-          accessPoint = { rssi: part.rssi, secure: part.secure }
+          accessPoint = { rssi: part.rssi, secure: part.secure, saved: part.saved, connected: part.connected }
         }
         ssid.set(part.bytes, offset)
         offset += part.bytes.length
@@ -156,20 +208,35 @@ class AquariumBle {
     return networks
   }
 
+  async getCurrentWifi() {
+    if (!this.canReadCurrentWifi) return ''
+    let ssid
+    for (let offset = 0; !ssid || offset < ssid.length;) {
+      await this.write(Uint8Array.of(7, offset).buffer)
+      const part = protocol.decodeCurrentWifi(await this.read(protocol.wifiCurrent))
+      if (!part.length || part.offset !== offset || (ssid && part.length !== ssid.length)) return ''
+      if (!ssid) ssid = new Uint8Array(part.length)
+      ssid.set(part.bytes, offset)
+      offset += part.bytes.length
+    }
+    return protocol.wifiNetworkName(ssid)
+  }
+
   async submit(packets) {
     for (const value of packets) {
       await this.write(value)
     }
     const state = await this.getStatus()
-    if (state.result) throw new Error(['', '设置无效，请检查输入', '设备保存失败', '设备的 Wi-Fi 服务不可用'][state.result] || '设备拒绝了设置')
+    if (state.result) throw new Error(['', '设置无效，请检查输入', '设备保存失败', '设备的 Wi-Fi 服务不可用', '此网络的保存信息已变更，请重新搜索'][state.result] || '设备拒绝了设置')
     return state
   }
 
   async close() {
-    await this.stopScan()
-    await this.disconnect()
+    this.closed = true
     wx.offBLECharacteristicValueChange(this.valueListener)
     wx.offBLEConnectionStateChange(this.connectionListener)
+    await this.stopScan()
+    await this.disconnect()
   }
 }
 

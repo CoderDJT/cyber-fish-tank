@@ -3,6 +3,22 @@ const command = '7FAB1002-7B15-47E2-A563-2939E2B51A40'
 const status = '7FAB1003-7B15-47E2-A563-2939E2B51A40'
 const location = '7FAB1004-7B15-47E2-A563-2939E2B51A40'
 const wifiScan = '7FAB1005-7B15-47E2-A563-2939E2B51A40'
+const wifiCurrent = '7FAB1006-7B15-47E2-A563-2939E2B51A40'
+const display = '7FAB1007-7B15-47E2-A563-2939E2B51A40'
+
+function encodeDisplay(face, inset) {
+  if (!Number.isInteger(face) || face < 0 || face > 4 ||
+      !Number.isInteger(inset) || inset < 0 || inset > 10) throw new Error('表盘或黑边宽度无效')
+  return Uint8Array.of(19, face, inset).buffer
+}
+
+function decodeDisplay(buffer) {
+  const values = new Uint8Array(buffer)
+  if (values.length !== 3 || values[0] !== 1 || values[1] > 4 || values[2] > 10) {
+    throw new Error('显示设置数据无效')
+  }
+  return { face: values[1], inset: values[2] }
+}
 
 function utf8(text) {
   const out = []
@@ -16,9 +32,10 @@ function utf8(text) {
   return Uint8Array.from(out)
 }
 
-function wifiPackets(ssid, password) {
+function wifiPackets(ssid, password, savedSecurity) {
   const name = ssid instanceof Uint8Array ? ssid : utf8(ssid)
-  const key = utf8(password)
+  const useSaved = typeof savedSecurity === 'boolean'
+  const key = useSaved ? new Uint8Array(0) : utf8(password)
   if (!name.length || name.length > 32 || name.includes(0)) throw new Error('Wi-Fi 名称需为 1–32 字节')
   if ((key.length && key.length < 8) || key.length > 63 || key.includes(0)) throw new Error('Wi-Fi 密码需为 8–63 字节，开放网络可留空')
   const data = Uint8Array.from([...name, ...key])
@@ -26,7 +43,7 @@ function wifiPackets(ssid, password) {
   for (let offset = 0; offset < data.length; offset += 18) {
     packets.push(Uint8Array.of(2, offset, ...data.subarray(offset, offset + 18)).buffer)
   }
-  packets.push(Uint8Array.of(3).buffer)
+  packets.push(useSaved ? Uint8Array.of(6, Number(savedSecurity)).buffer : Uint8Array.of(3).buffer)
   return packets
 }
 
@@ -47,7 +64,22 @@ function decodeWifiScan(buffer) {
   if (length > 32 || offset >= length || bytes.length !== Math.min(12, length - offset)) {
     throw new Error('Wi-Fi 名称数据无效')
   }
-  return { state, count, index, offset, length, bytes, rssi: view.getInt8(6), secure: view.getUint8(7) === 1 }
+  const flags = view.getUint8(7)
+  return {
+    state, count, index, offset, length, bytes, rssi: view.getInt8(6),
+    secure: !!(flags & 1), saved: !!(flags & 2), connected: !!(flags & 4)
+  }
+}
+
+function decodeCurrentWifi(buffer) {
+  const packet = new Uint8Array(buffer)
+  if (packet.length < 3 || packet.length > 20 || packet[0] !== 1) throw new Error('当前网络数据无效')
+  const [, length, offset] = packet
+  const bytes = packet.subarray(3)
+  if (length > 32 || offset > 31 || bytes.length !== Math.min(17, Math.max(0, length - offset))) {
+    throw new Error('当前网络名称数据无效')
+  }
+  return { length, offset, bytes }
 }
 
 function wifiNetworkName(ssid) {
@@ -123,6 +155,6 @@ function decodeLocation(buffer) {
 }
 
 module.exports = {
-  service, command, status, location, wifiScan, wifiPackets, decodeWifiScan, wifiNetworkName,
-  encodePlaylist, encodeView, encodeLocation, decodeStatus, decodeLocation
+  service, command, status, location, wifiScan, wifiCurrent, wifiPackets, decodeWifiScan, decodeCurrentWifi, wifiNetworkName,
+  encodePlaylist, encodeView, encodeLocation, decodeStatus, decodeLocation, display, encodeDisplay, decodeDisplay
 }

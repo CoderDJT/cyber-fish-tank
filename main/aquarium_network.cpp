@@ -3,7 +3,9 @@
 #if CONFIG_AQUARIUM_NETWORK
 
 #include "aquarium_network.h"
+#include "clock_faces.h"
 #include "weather_cities.h"
+#include "wifi_profiles.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -37,6 +39,7 @@ void ble_store_config_init(void);
 namespace {
 constexpr char tag[] = "aq-network";
 constexpr char nvsNamespace[] = "aqnet";
+constexpr char profilesKey[] = "wifi_profiles";
 constexpr int64_t firstValidTime = 1704067200;
 constexpr uint8_t protocolVersion = 1;
 constexpr unsigned packetLimit = 20;
@@ -58,10 +61,15 @@ struct ScanResults {
   AccessPoint points[maxNetworks];
 };
 
-struct Credentials {
-  uint8_t ssidLength;
-  uint8_t passwordLength;
-  uint8_t data[32 + 63];
+struct WifiRequest {
+  Credentials credentials;
+  bool reuse;
+};
+
+struct ConnectedNetwork {
+  uint8_t ssid[32];
+  uint8_t length;
+  bool secure;
 };
 
 struct Settings {
@@ -80,14 +88,22 @@ constexpr Settings initialSettings {
 };
 
 NetworkSnapshot state {initialSettings.playlist, initialSettings.location, {},
-                       WifiState::Unconfigured, 0, 0, DisplayMode::Auto, -1};
+                       WifiState::Unconfigured, 0, 0, DisplayMode::Auto, -1, {0, 2}};
+
+bool validDisplay(DisplaySettings value) {
+  return value.face <= clockFaceCount && value.inset <= 10;
+}
 portMUX_TYPE stateLock = portMUX_INITIALIZER_UNLOCKED;
 QueueHandle_t credentialQueue;
 bool hasAddress;
 bool wifiAvailable;
+WifiProfiles savedWifi;
+ConnectedNetwork currentWifi{};
 ScanResults wifiScan{};
 uint8_t scanIndex = noNetwork;
 uint8_t scanOffset = 0;
+bool scanWithFlags = false;
+uint8_t currentWifiOffset = 0;
 
 template <typename T>
 bool loadBlob(const char* key, T& value) {
@@ -115,10 +131,16 @@ bool validLocation(const WeatherLocation& l) {
          l.utcMinutes >= -720 && l.utcMinutes <= 840 && l.city < weatherCityCount;
 }
 
-bool validCredentials(const Credentials& c) {
-  if (!c.ssidLength || c.ssidLength > 32 || c.passwordLength > 63 ||
-      (c.passwordLength && c.passwordLength < 8)) return false;
-  return !std::memchr(c.data, '\0', c.ssidLength + c.passwordLength);
+WifiProfiles loadWifiProfiles() {
+  WifiProfiles profiles{};
+  if (loadBlob(profilesKey, profiles) && validWifiProfiles(profiles)) return profiles;
+  profiles = {};
+  Credentials previous{};
+  if (loadBlob("wifi", previous) && validCredentials(previous)) {
+    rememberWifiProfile(profiles, previous);
+    if (!saveBlob(profilesKey, profiles)) ESP_LOGW(tag, "Could not migrate the saved Wi-Fi profile");
+  }
+  return profiles;
 }
 
 void setWifiState(WifiState status) {
@@ -140,11 +162,20 @@ bool connected() {
   return online;
 }
 
+void publishConnectedWifi(const Credentials& credentials) {
+  portENTER_CRITICAL(&stateLock);
+  std::memcpy(currentWifi.ssid, credentials.data, credentials.ssidLength);
+  currentWifi.length = credentials.ssidLength;
+  currentWifi.secure = credentials.passwordLength != 0;
+  portEXIT_CRITICAL(&stateLock);
+}
+
 void wifiEvent(void*, esp_event_base_t base, int32_t event, void*) {
-  if ((base == IP_EVENT && event == IP_EVENT_STA_GOT_IP) ||
+  if ((base == IP_EVENT && (event == IP_EVENT_STA_GOT_IP || event == IP_EVENT_STA_LOST_IP)) ||
       (base == WIFI_EVENT && event == WIFI_EVENT_STA_DISCONNECTED)) {
     portENTER_CRITICAL(&stateLock);
-    hasAddress = base == IP_EVENT;
+    hasAddress = base == IP_EVENT && event == IP_EVENT_STA_GOT_IP;
+    if (!hasAddress) currentWifi = {};
     portEXIT_CRITICAL(&stateLock);
   }
 }
@@ -156,6 +187,7 @@ bool initWifi() {
   if (esp_wifi_init(&config) != ESP_OK || esp_wifi_set_storage(WIFI_STORAGE_RAM) != ESP_OK ||
       esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, wifiEvent, nullptr) != ESP_OK ||
       esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifiEvent, nullptr) != ESP_OK ||
+      esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, wifiEvent, nullptr) != ESP_OK ||
       esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK || esp_wifi_start() != ESP_OK) return false;
 
   esp_sntp_config_t clockConfig = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
@@ -166,23 +198,27 @@ bool initWifi() {
   return true;
 }
 
-bool applyCredentials(const Credentials& credentials) {
+void stopWifiConnection() {
   esp_wifi_disconnect();
   portENTER_CRITICAL(&stateLock);
   hasAddress = false;
+  currentWifi = {};
   portEXIT_CRITICAL(&stateLock);
+}
+
+bool connectWifi(const Credentials& credentials) {
   if (!validCredentials(credentials)) return false;
   wifi_config_t config{};
   std::memcpy(config.sta.ssid, credentials.data, credentials.ssidLength);
   std::memcpy(config.sta.password, credentials.data + credentials.ssidLength, credentials.passwordLength);
-  return esp_wifi_set_config(WIFI_IF_STA, &config) == ESP_OK;
+  return esp_wifi_set_config(WIFI_IF_STA, &config) == ESP_OK && esp_wifi_connect() == ESP_OK;
 }
 
 bool usingNetwork(const Credentials& credentials) {
   wifi_ap_record_t accessPoint{};
   return esp_wifi_sta_get_ap_info(&accessPoint) == ESP_OK &&
-         std::strlen(reinterpret_cast<const char*>(accessPoint.ssid)) == credentials.ssidLength &&
-         std::memcmp(accessPoint.ssid, credentials.data, credentials.ssidLength) == 0;
+         matchesNetwork(credentials, accessPoint.ssid, strnlen(reinterpret_cast<const char*>(accessPoint.ssid),
+                        sizeof(accessPoint.ssid)), accessPoint.authmode != WIFI_AUTH_OPEN);
 }
 
 bool getWeather(const WeatherLocation& location, WeatherReading& result) {
@@ -248,51 +284,74 @@ esp_err_t scanAccessPoints(ScanResults& results) {
 }
 
 void wifiTask(void*) {
-  Credentials saved{};
-  if (!loadBlob("wifi", saved) || !validCredentials(saved)) saved = {};
-  bool configured = applyCredentials(saved);
+  WifiProfiles profiles = savedWifi;
+  Credentials target{};
+  unsigned nextProfile = 0;
+  int64_t nextAuto = 0;
   int64_t attemptEnds = 0;
-  int64_t nextConnect = 0;
   int64_t nextWeather = 0;
   int64_t nextScan = 0;
   unsigned scanRetries = 0;
   WeatherLocation lastLocation{};
-  bool wasOnline = false;
+  bool online = false;
+  bool manual = false;
   bool rejected = false;
-  Credentials pending{};
   for (;;) {
+    WifiRequest request{};
+    const bool submitted = xQueueReceive(credentialQueue, &request, pdMS_TO_TICKS(250)) == pdTRUE;
     const int64_t seconds = esp_timer_get_time() / 1000000;
-    Credentials submitted{};
-    if (xQueueReceive(credentialQueue, &submitted, pdMS_TO_TICKS(250)) == pdTRUE) {
-      pending = submitted;
-      configured = applyCredentials(pending);
-      attemptEnds = seconds + (configured ? 25 : 1);
-      nextConnect = 0;
+
+    if (submitted && !(request.reuse && online && connected() && usingNetwork(request.credentials))) {
+      stopWifiConnection();
+      target = request.credentials;
+      attemptEnds = seconds + (connectWifi(target) ? 24 : 1);
+      manual = true;
       rejected = false;
-      wasOnline = false;
+      online = false;
+      nextProfile = 0;
+    } else if (online && !connected()) {
+      online = false;
+      nextAuto = seconds;
+      nextProfile = 0;
     }
 
-    const bool online = connected() && (!attemptEnds || (configured && usingNetwork(pending)));
-    if (online && !wasOnline) {
+    if (attemptEnds && connected() && usingNetwork(target)) {
+      online = true;
+      manual = false;
+      rejected = false;
+      attemptEnds = 0;
+      nextProfile = 0;
+      auto updated = profiles;
+      if (rememberWifiProfile(updated, target)) {
+        if (saveBlob(profilesKey, updated)) {
+          profiles = updated;
+          portENTER_CRITICAL(&stateLock);
+          savedWifi = profiles;
+          portEXIT_CRITICAL(&stateLock);
+        } else {
+          ESP_LOGW(tag, "Wi-Fi profile could not be saved");
+        }
+      }
+      publishConnectedWifi(target);
+      ESP_LOGI(tag, "Wi-Fi connected; %u saved profile(s)", profiles.count);
       esp_netif_sntp_start();
       nextWeather = 0;
-    }
-    wasOnline = online;
-
-    if (online && attemptEnds) {
-      if (saveBlob("wifi", pending)) saved = pending;
-      else ESP_LOGW(tag, "Wi-Fi credentials could not be saved");
-      pending = {};
-      attemptEnds = 0;
     } else if (attemptEnds && seconds >= attemptEnds) {
-      configured = applyCredentials(saved);
-      pending = {};
+      stopWifiConnection();
       attemptEnds = 0;
-      nextConnect = 0;
-      rejected = true;
+      if (manual) {
+        rejected = true;
+        nextAuto = seconds + 4;
+      } else if (nextProfile >= profiles.count) {
+        nextProfile = 0;
+        nextAuto = seconds + 5;
+      }
+      manual = false;
     }
 
     const bool scanning = scanPending() && !attemptEnds;
+    setWifiState(online ? WifiState::Online : rejected ? WifiState::Rejected :
+                 attemptEnds ? WifiState::Connecting : profiles.count ? WifiState::Offline : WifiState::Unconfigured);
     if (scanning && seconds >= nextScan) {
       ScanResults results{};
       const auto result = scanAccessPoints(results);
@@ -312,13 +371,13 @@ void wifiTask(void*) {
       continue;
     }
 
-    if (!scanning && !online && configured && seconds >= nextConnect) {
-      esp_wifi_connect();
-      nextConnect = seconds + 8;
+    if (!scanning && !online && !attemptEnds && profiles.count && seconds >= nextAuto) {
+      // Each call lets the station finish scanning, authenticating and obtaining DHCP.
+      // Try other saved SSIDs only after this attempt finishes or times out.
+      rejected = false;
+      target = profiles.entries[nextProfile++];
+      attemptEnds = seconds + (connectWifi(target) ? 16 : 1);
     }
-
-    setWifiState(rejected ? WifiState::Rejected : online ? WifiState::Online :
-                 attemptEnds ? WifiState::Connecting : configured ? WifiState::Offline : WifiState::Unconfigured);
 
     const auto location = aquariumNetworkSnapshot().location;
     if (!online || std::time(nullptr) < firstValidTime) continue;
@@ -336,7 +395,7 @@ void wifiTask(void*) {
   }
 }
 
-// 7fab1001/2/3/4/5-7b15-47e2-a563-2939e2b51a40: service, commands, state, location, Wi-Fi scan.
+// Service, commands, state, location, Wi-Fi scan, current SSID and display settings.
 #define AQ_UUID(code) BLE_UUID128_INIT(0x40, 0x1a, 0xb5, 0xe2, 0x39, 0x29, 0x63, 0xa5, \
                                        0xe2, 0x47, 0x15, 0x7b, code, 0x10, 0xab, 0x7f)
 const ble_uuid128_t serviceUuid = AQ_UUID(1);
@@ -344,9 +403,11 @@ const ble_uuid128_t commandUuid = AQ_UUID(2);
 const ble_uuid128_t stateUuid = AQ_UUID(3);
 const ble_uuid128_t locationUuid = AQ_UUID(4);
 const ble_uuid128_t wifiScanUuid = AQ_UUID(5);
+const ble_uuid128_t currentWifiUuid = AQ_UUID(6);
+const ble_uuid128_t displayUuid = AQ_UUID(7);
 #undef AQ_UUID
 
-enum Result : uint8_t { Ok, Invalid, SaveFailed, Unavailable };
+enum Result : uint8_t { Ok, Invalid, SaveFailed, Unavailable, ProfileNotFound };
 Result lastResult = Ok;
 Credentials incoming{};
 unsigned received;
@@ -360,6 +421,14 @@ uint32_t readLE(const uint8_t* in, unsigned bytes) {
 
 void writeLE(uint8_t* out, uint32_t value, unsigned bytes) {
   for (unsigned i = 0; i < bytes; ++i) out[i] = static_cast<uint8_t>(value >> (8 * i));
+}
+
+Result queueWifi(const Credentials& credentials, bool reuse) {
+  if (!wifiAvailable) return Unavailable;
+  const WifiRequest request{credentials, reuse};
+  if (xQueueOverwrite(credentialQueue, &request) != pdPASS) return Unavailable;
+  setWifiState(WifiState::Connecting);
+  return Ok;
 }
 
 Result configure(const uint8_t* data, unsigned length) {
@@ -385,22 +454,41 @@ Result configure(const uint8_t* data, unsigned length) {
       Result result = Invalid;
       if (length == 1 && received == unsigned(incoming.ssidLength + incoming.passwordLength) &&
           validCredentials(incoming)) {
-        result = wifiAvailable && xQueueOverwrite(credentialQueue, &incoming) == pdPASS ? Ok : Unavailable;
-        if (result == Ok) setWifiState(WifiState::Connecting);
+        result = queueWifi(incoming, false);
       }
       incoming = {};
       received = 0;
       return result;
     }
     case 4:  // Start a scan and select the status-only response.
-      if (length != 1) return Invalid;
+      if (length != 1 && (length != 2 || data[1] != 1)) return Invalid;
       scanIndex = noNetwork;
       scanOffset = 0;
+      scanWithFlags = length == 2;
       return requestAquariumWifiScan() ? Ok : Unavailable;
     case 5:  // Select a network and byte offset for the next scan read.
       if (length != 3 || data[1] >= maxNetworks || data[2] >= sizeof(AccessPoint::ssid)) return Invalid;
       scanIndex = data[1];
       scanOffset = data[2];
+      return Ok;
+    case 6: {  // Use a saved profile matching the uploaded SSID and security type.
+      Result result = Invalid;
+      if (length == 2 && data[1] <= 1 && !incoming.passwordLength && received == incoming.ssidLength &&
+          validCredentials(incoming)) {
+        Credentials saved{};
+        portENTER_CRITICAL(&stateLock);
+        const int index = findWifiProfile(savedWifi, incoming.data, incoming.ssidLength, data[1] != 0);
+        if (index >= 0) saved = savedWifi.entries[index];
+        portEXIT_CRITICAL(&stateLock);
+        result = saved.ssidLength ? queueWifi(saved, true) : ProfileNotFound;
+      }
+      incoming = {};
+      received = 0;
+      return result;
+    }
+    case 7:
+      if (length != 2 || data[1] >= sizeof(currentWifi.ssid)) return Invalid;
+      currentWifiOffset = data[1];
       return Ok;
     case 16: {  // Ordered playlist, one byte ID and two bytes duration per entry.
       if (length < 2 || data[1] > maxScenes || length != 2u + 3u * data[1]) return Invalid;
@@ -443,6 +531,16 @@ Result configure(const uint8_t* data, unsigned length) {
       portEXIT_CRITICAL(&stateLock);
       return Ok;
     }
+    case 19: {
+      if (length != 3) return Invalid;
+      const DisplaySettings value{data[1], data[2]};
+      if (!validDisplay(value)) return Invalid;
+      if (!saveBlob("display", value)) return SaveFailed;
+      portENTER_CRITICAL(&stateLock);
+      state.display = value;
+      portEXIT_CRITICAL(&stateLock);
+      return Ok;
+    }
     default: return Invalid;
   }
 }
@@ -461,6 +559,11 @@ unsigned readScan(uint8_t* out) {
       out[5] = point.length;
       out[6] = static_cast<uint8_t>(point.rssi);
       out[7] = point.secure;
+      if (scanWithFlags) {
+        if (findWifiProfile(savedWifi, point.ssid, point.length, point.secure) >= 0) out[7] |= 2;
+        if (hasAddress && point.length == currentWifi.length && point.secure == currentWifi.secure &&
+            std::memcmp(point.ssid, currentWifi.ssid, point.length) == 0) out[7] |= 4;
+      }
       const unsigned size = std::min(packetLimit - 8, unsigned(point.length - scanOffset));
       std::memcpy(out + 8, point.ssid + scanOffset, size);
       length = 8 + size;
@@ -468,6 +571,17 @@ unsigned readScan(uint8_t* out) {
   }
   portEXIT_CRITICAL(&stateLock);
   return length;
+}
+
+unsigned readCurrentWifi(uint8_t* out) {
+  portENTER_CRITICAL(&stateLock);
+  const unsigned length = hasAddress ? currentWifi.length : 0;
+  out[1] = length;
+  out[2] = currentWifiOffset;
+  const unsigned size = currentWifiOffset < length ? std::min(packetLimit - 3, length - currentWifiOffset) : 0;
+  if (size) std::memcpy(out + 3, currentWifi.ssid + currentWifiOffset, size);
+  portEXIT_CRITICAL(&stateLock);
+  return 3 + size;
 }
 
 int accessCharacteristic(uint16_t connection, uint16_t, ble_gatt_access_ctxt* context, void*) {
@@ -498,6 +612,12 @@ int accessCharacteristic(uint16_t connection, uint16_t, ble_gatt_access_ctxt* co
     length = 13;
   } else if (ble_uuid_cmp(context->chr->uuid, &wifiScanUuid.u) == 0) {
     length = readScan(out);
+  } else if (ble_uuid_cmp(context->chr->uuid, &currentWifiUuid.u) == 0) {
+    length = readCurrentWifi(out);
+  } else if (ble_uuid_cmp(context->chr->uuid, &displayUuid.u) == 0) {
+    out[1] = current.display.face;
+    out[2] = current.display.inset;
+    length = 3;
   } else {
     out[1] = lastResult;
     out[2] = static_cast<uint8_t>(current.wifi);
@@ -527,6 +647,8 @@ const ble_gatt_chr_def characteristics[] = {
   characteristic(stateUuid, securedRead),
   characteristic(locationUuid, securedRead),
   characteristic(wifiScanUuid, securedRead),
+  characteristic(currentWifiUuid, securedRead),
+  characteristic(displayUuid, securedRead),
   {},
 };
 const ble_gatt_svc_def services[] = {
@@ -554,6 +676,18 @@ int gapEvent(ble_gap_event* event, void*) {
     case BLE_GAP_EVENT_ENC_CHANGE:
       setPairingCode(-1);
       break;
+    case BLE_GAP_EVENT_REPEAT_PAIRING: {
+      // A phone may have removed its bond. A replacement must still use authenticated SC pairing.
+      const auto& pairing = event->repeat_pairing;
+      ble_gap_conn_desc peer{};
+      if (!pairing.new_authenticated || !pairing.new_sc || !pairing.new_bonding ||
+          pairing.new_key_size < pairing.cur_key_size ||
+          ble_gap_conn_find(pairing.conn_handle, &peer) != 0 ||
+          ble_store_util_delete_peer(&peer.peer_id_addr) != 0) {
+        return BLE_GAP_REPEAT_PAIRING_IGNORE;
+      }
+      return BLE_GAP_REPEAT_PAIRING_RETRY;
+    }
     case BLE_GAP_EVENT_DISCONNECT:
       setPairingCode(-1);
       incoming = {};
@@ -569,11 +703,15 @@ int gapEvent(ble_gap_event* event, void*) {
 }
 
 void advertise() {
+  // Include a short name in the first packet for phones that miss the scan response.
+  static constexpr char shortName[] = "CyberTk";
   ble_hs_adv_fields fields{};
   fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
   fields.uuids128 = &serviceUuid;
   fields.num_uuids128 = 1;
   fields.uuids128_is_complete = 1;
+  fields.name = reinterpret_cast<const uint8_t*>(shortName);
+  fields.name_len = sizeof(shortName) - 1;
   ble_hs_adv_fields response{};
   const char* name = ble_svc_gap_device_name();
   response.name = reinterpret_cast<const uint8_t*>(name);
@@ -592,6 +730,10 @@ void bleSync() {
   if (ble_hs_util_ensure_addr(0) == 0 && ble_hs_id_infer_auto(0, &addressType) == 0) {
     advertise();
     ESP_LOGI(tag, "BLE configuration service ready");
+    int bonds = 0;
+    if (ble_store_util_count(BLE_STORE_OBJ_TYPE_PEER_SEC, &bonds) == 0) {
+      ESP_LOGI(tag, "Loaded %d saved BLE bond(s)", bonds);
+    }
   }
 }
 
@@ -607,10 +749,13 @@ bool initBle() {
   if (ble_svc_gap_device_name_set("CyberTank WiFi") != 0 || ble_gatts_count_cfg(services) != 0 ||
       ble_gatts_add_svcs(services) != 0) return false;
   ble_hs_cfg.sync_cb = bleSync;
+  ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
   ble_hs_cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY;
   ble_hs_cfg.sm_mitm = 1;
   ble_hs_cfg.sm_sc = 1;
-  ble_hs_cfg.sm_bonding = 0;
+  ble_hs_cfg.sm_bonding = 1;
+  ble_hs_cfg.sm_our_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
+  ble_hs_cfg.sm_their_key_dist |= BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
   ble_store_config_init();
   nimble_port_freertos_init(bleHost);
   return true;
@@ -634,6 +779,8 @@ bool requestAquariumWifiScan() {
 }
 
 void startAquariumNetwork() {
+  DisplaySettings display{};
+  if (loadBlob("display", display) && validDisplay(display)) state.display = display;
   Settings saved{};
   if (loadBlob("settings", saved) && saved.version == 1 && validPlaylist(saved.playlist) && validLocation(saved.location) &&
       static_cast<unsigned>(saved.mode) <= maxScenes) {
@@ -642,7 +789,9 @@ void startAquariumNetwork() {
     state.requestedView = saved.mode;
     ++state.viewRevision;
   }
-  credentialQueue = xQueueCreate(1, sizeof(Credentials));
+  savedWifi = loadWifiProfiles();
+  ESP_LOGI(tag, "Loaded %u saved Wi-Fi profile(s)", savedWifi.count);
+  credentialQueue = xQueueCreate(1, sizeof(WifiRequest));
   wifiAvailable = credentialQueue && initWifi() && xTaskCreate(wifiTask, "aq-wifi", 8192, nullptr, 3, nullptr) == pdPASS;
   if (!wifiAvailable) ESP_LOGE(tag, "Wi-Fi service unavailable");
   if (!initBle()) ESP_LOGE(tag, "BLE configuration service unavailable");

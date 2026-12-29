@@ -8,9 +8,10 @@
 
   <view class="card">
     <view class="card-title">蓝牙连接</view>
-    <button wx:if="{{!connected}}" class="primary" disabled="{{busy || scanning}}" bindtap="scan">{{scanning ? '正在搜索…' : '搜索鱼缸'}}</button>
+    <button wx:if="{{!connected && hasLastTank}}" class="primary" disabled="{{busy || scanning}}" bindtap="connectLastTank">{{reconnecting ? '正在重连…' : '连接上次的鱼缸'}}</button>
+    <button wx:if="{{!connected}}" class="{{hasLastTank ? 'secondary' : 'primary'}}" disabled="{{busy || scanning}}" bindtap="scan">{{scanning ? '正在搜索…' : '搜索鱼缸'}}</button>
     <view wx:if="{{!connected}}" wx:for="{{devices}}" wx:key="id" class="device-row">
-      <view class="device-name">{{item.name}} <text class="rssi">{{item.rssi}} dBm</text></view>
+      <view class="device-name">{{item.name}} <text wx:if="{{item.rssi !== null}}" class="rssi">{{item.rssi}} dBm</text></view>
       <button class="mini" size="mini" disabled="{{busy}}" data-id="{{item.id}}" bindtap="connect">连接</button>
     </view>
     <view wx:if="{{connected}}" class="row actions">
@@ -21,6 +22,7 @@
 
   <view class="card" wx:if="{{connected}}">
     <view class="card-title">Wi-Fi 配网</view>
+    <view wx:if="{{wifiCurrentName}}" class="credit">当前网络 {{wifiCurrentName}}</view>
     <picker wx:if="{{wifiOptions.length}}" range="{{wifiOptions}}" value="{{wifiIndex + 1}}" disabled="{{busy}}" bindchange="chooseWifi">
       <view class="field picker">{{wifiOptions[wifiIndex + 1]}} <text class="chevron">›</text></view>
     </picker>
@@ -29,8 +31,9 @@
       <button class="secondary" wx:if="{{!wifiManual}}" disabled="{{busy}}" bindtap="enterWifiManually">手动填写</button>
     </view>
     <input wx:if="{{wifiManual}}" class="field" placeholder="2.4 GHz Wi-Fi 名称" value="{{ssid}}" data-name="ssid" bindinput="input" />
-    <input wx:if="{{wifiManual || (wifiIndex >= 0 && wifiSecure)}}" class="field" placeholder="Wi-Fi 密码" password value="{{password}}" data-name="password" bindinput="input" />
-    <button wx:if="{{wifiManual || wifiIndex >= 0}}" class="primary" disabled="{{busy}}" bindtap="provision">连接 Wi-Fi</button>
+    <button wx:if="{{wifiSaved && wifiSecure && !wifiUpdatePassword}}" class="secondary" disabled="{{busy}}" bindtap="updateWifiPassword">更新密码</button>
+    <input wx:if="{{wifiManual || (wifiIndex >= 0 && wifiSecure && (!wifiSaved || wifiUpdatePassword))}}" class="field" placeholder="Wi-Fi 密码" password value="{{password}}" data-name="password" bindinput="input" />
+    <button wx:if="{{wifiManual || (wifiIndex >= 0 && (!wifiSelectedConnected || wifiUpdatePassword))}}" class="primary" disabled="{{busy}}" bindtap="provision">{{wifiSaved && !wifiUpdatePassword ? '连接已保存网络' : '连接 Wi-Fi'}}</button>
   </view>
 
   <view class="card" wx:if="{{connected}}">
@@ -40,6 +43,22 @@
       <button wx:for="{{sceneChoices}}" wx:key="id" class="chip {{mode === item.id ? 'selected' : ''}}"
               data-id="{{item.id}}" disabled="{{busy}}" bindtap="show">{{item.name}}</button>
     </view>
+    <block wx:if="{{canSetDisplay}}">
+      <view class="divider" />
+      <view class="card-title">时钟表盘</view>
+      <view class="chips">
+        <button wx:for="{{faces}}" wx:key="*this" class="chip {{face === index ? 'selected' : ''}}"
+                data-face="{{index}}" disabled="{{busy}}" bindtap="setDisplay">{{item}}</button>
+      </view>
+      <view class="credit">{{face === 0 ? '时钟每 5 秒更换表盘。' : face === 4 ? '纯黑背景，仅显示发光时分。' : ''}}{{mode !== 4 ? '点上方「时钟」可立即查看。' : ''}}</view>
+      <view class="divider" />
+      <view class="row timezone">
+        <text>每边留黑 {{inset}} 像素</text>
+        <text class="unit">{{240 - 2 * inset}} × {{240 - 2 * inset}}</text>
+      </view>
+      <slider min="0" max="10" step="1" value="{{inset}}" disabled="{{busy}}" activeColor="#176345" block-size="20" bindchange="setDisplay" />
+      <view class="row timezone unit"><text>全屏</text><text>遮住棱镜外沿</text></view>
+    </block>
     <view class="divider" />
     <view class="card-title">轮播顺序与时长</view>
     <view class="chips selector">

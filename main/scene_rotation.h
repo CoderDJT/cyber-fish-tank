@@ -25,6 +25,7 @@ struct Playlist {
 struct ScenePosition {
   DisplayMode view;
   uint64_t elapsedMs;
+  uint64_t previousVisitsMs = 0;
 };
 
 constexpr bool validPlaylist(const Playlist& playlist) {
@@ -46,11 +47,12 @@ constexpr ScenePosition sceneAt(const Playlist& playlist, DisplayMode mode, uint
   uint32_t cycleSeconds = 0;
   for (unsigned i = 0; i < playlist.count; ++i) cycleSeconds += playlist.slots[i].seconds;
   if (!cycleSeconds) return {DisplayMode::Planted, elapsedMs};
-  uint64_t position = elapsedMs % (cycleSeconds * 1000);
+  const uint32_t cycleMs = cycleSeconds * 1000;
+  uint64_t position = elapsedMs % cycleMs;
   for (unsigned i = 0; i < playlist.count; ++i) {
     const auto& slot = playlist.slots[i];
     const uint32_t duration = slot.seconds * 1000;
-    if (position < duration) return {slot.view, position};
+    if (position < duration) return {slot.view, position, (elapsedMs / cycleMs) * duration};
     position -= duration;
   }
   return {DisplayMode::Planted, elapsedMs};
