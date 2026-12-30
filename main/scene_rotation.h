@@ -28,6 +28,14 @@ struct ScenePosition {
   uint64_t previousVisitsMs = 0;
 };
 
+constexpr DisplayMode nextManualScene(const Playlist& playlist, DisplayMode current) {
+  if (current == DisplayMode::Auto || playlist.count == 0) return current;
+  for (unsigned i = 0; i < playlist.count; ++i) {
+    if (playlist.slots[i].view == current) return playlist.slots[(i + 1) % playlist.count].view;
+  }
+  return playlist.slots[0].view;
+}
+
 constexpr bool validPlaylist(const Playlist& playlist) {
   if (playlist.count < 1 || playlist.count > maxScenes) return false;
   uint8_t seen = 0;

@@ -24,6 +24,11 @@ menu "Prism aquarium display"
         int "Active-high backlight control GPIO (-1 if always powered)"
         default -1
 
+    config AQUARIUM_VIBRATION_GPIO
+        int "Digital vibration sensor DO GPIO (-1 to disable)"
+        range -1 48
+        default 4
+
     config AQUARIUM_TFT_ROTATION
         int "Panel orientation (0-3 normal, 4-7 mirrored)"
         range 0 7

@@ -9,6 +9,7 @@
 #include "sim.h"
 #include "renderer.h"
 #include "scene_rotation.h"
+#include "vibration.h"
 #include "bubbles.h"
 #include "critters.h"
 #include "visitors.h"
@@ -51,6 +52,17 @@ static const char* viewName(DisplayMode view) {
     case DisplayMode::Auto: return "AUTO";
   }
   return "AUTO";
+}
+
+static void switchOnKnock(const Playlist& playlist, uint64_t nowMs) {
+  const auto next = nextManualScene(playlist, mode);
+  if (next == mode) return;
+  mode = next;
+  modeSinceMs = nowMs;
+#if CONFIG_AQUARIUM_NETWORK
+  previewGlass = false;
+#endif
+  std::printf("VIB VIEW %s\n", viewName(mode));
 }
 
 #define PERF_LOG 0     // 1: print frame timings every 5 s
@@ -154,6 +166,7 @@ Aquascape:
  VIEW GLASS     preview the transparent clock (Wi-Fi firmware)
  VIEW WEATHER   local weather (Wi-Fi firmware)
  VIEW           show current view
+ VIB            vibration input, idle level and knock count since boot
  SCHEDULE       show daily screen times and current state (Wi-Fi firmware)
  SCHEDULE ON 08:00 23:00  set daily on and off times, or SCHEDULE OFF to disable
 )", stdout);
@@ -212,7 +225,9 @@ static void runCommand(char* line) {
   int n = 0;
   for (char* t = strtok(line, " \t\r"); t && n < 8; t = strtok(nullptr, " \t\r")) tok[n++] = t;
   if (n == 0) return;
-  if (!strcasecmp(tok[0], "SET")) {
+  if (!strcasecmp(tok[0], "VIB") && n == 1) {
+    reportVibration(true);
+  } else if (!strcasecmp(tok[0], "SET")) {
     if (n >= 2 && !strcasecmp(tok[1], "ALL")) {
       if (n != 2 + N_PLACES) {
         std::printf("ERROR: SET ALL needs %d codes, got %d\n", N_PLACES, n - 2);
@@ -260,6 +275,8 @@ static void runCommand(char* line) {
 #if CONFIG_AQUARIUM_NETWORK
       previewGlass = !strcasecmp(tok[1], "GLASS");
 #endif
+      // A knock received under the old mode must not affect the new mode.
+      reportVibration();
       modeSinceMs = nowMs;
     } else if (n != 1) {
       std::puts("ERROR: VIEW accepts one mode (HELP)");
@@ -485,6 +502,7 @@ static void setup() {
   std::printf("sprites baked in %lu ms\n", (unsigned long)(millis() - t0));
 
   loadPlaces();
+  startVibrationSensor();
   makeSim(sim);
   if (sim.ebiDay) {
     secretText.setColorDepth(16);
@@ -539,11 +557,13 @@ static void loop() {
 
   uint32_t now = micros();
   const uint64_t nowMs = monotonicMs();
+  const bool knocked = reportVibration();
 #if CONFIG_AQUARIUM_NETWORK
   static uint32_t playlistRevision = 0;
   static uint32_t viewRevision = 0;
   auto network = aquariumNetworkSnapshot();
-  if (network.viewRevision != viewRevision) {
+  const bool viewChanged = network.viewRevision != viewRevision;
+  if (viewChanged) {
     previewGlass = false;
     viewRevision = network.viewRevision;
     mode = network.requestedView;
@@ -558,11 +578,6 @@ static void loop() {
     lastFace = network.display.face;
     previewGlass = false;
   }
-  if (previewGlass) network.display.face = static_cast<uint8_t>(ClockFace::Glass);
-  const auto scene = sceneAt(network.playlist, mode, nowMs - modeSinceMs);
-  const DisplayMode view = scene.view;
-  const uint64_t clipElapsedMs = scene.elapsedMs;
-  const bool card = network.pairingCode >= 0 || view == DisplayMode::Clock || view == DisplayMode::Weather;
   static DisplayMode lastCard = DisplayMode::Auto;
   static bool awake = true;
   const bool requested = !network.schedule.enabled ||
@@ -578,6 +593,12 @@ static void loop() {
     vTaskDelay(pdMS_TO_TICKS(200));
     return;
   }
+  if (knocked && !viewChanged && network.pairingCode < 0) switchOnKnock(network.playlist, nowMs);
+  if (previewGlass) network.display.face = static_cast<uint8_t>(ClockFace::Glass);
+  const auto scene = sceneAt(network.playlist, mode, nowMs - modeSinceMs);
+  const DisplayMode view = scene.view;
+  const uint64_t clipElapsedMs = scene.elapsedMs;
+  const bool card = network.pairingCode >= 0 || view == DisplayMode::Clock || view == DisplayMode::Weather;
   static int32_t lastPin = -1;
   const int inset = network.display.inset;
   const bool clock = view == DisplayMode::Clock && network.pairingCode < 0;
@@ -595,6 +616,9 @@ static void loop() {
   lastPin = network.pairingCode;
   lastCardTick = cardTick;
 #else
+  constexpr Playlist manualScenes{3, {{DisplayMode::Planted, 30}, {DisplayMode::Betta, 30},
+                                      {DisplayMode::Prism, 30}}};
+  if (knocked) switchOnKnock(manualScenes, nowMs);
   constexpr int inset = 2;
   constexpr bool resized = false;
   const uint64_t elapsedMs = nowMs - modeSinceMs;

@@ -97,6 +97,22 @@ python tools/pack_betta_frames.py build/betta-edge-frames.rgb main/assets/betta_
 | VCC、GND | 对于支持 3.3 V 供电的模块，分别接 3V3、GND |
 | BL / BLK | 按模块说明使能。固件默认不驱动背光引脚 |
 
+### 三针振动传感器
+
+适用于支持 3.3 V 供电、带数字输出的 [SW-420 类振动模块](https://docs.sunfounder.com/projects/umsk/en/latest/01_components_basic/24-component_vibration.html)。断电后按实物引脚标记接线，原屏幕接线保持不变。
+
+| 传感器引脚 | ESP32-S3 |
+| --- | --- |
+| VCC | 3V3 |
+| GND | GND |
+| DO / D0 | GPIO4 |
+
+模块固定在底座上，上电时保持静止。固件根据启动时的 DO 电平选择触发边沿，连续脉冲间隔不足 1.5 秒时视为一次振动，快速连敲也会合并。计数在重启后清零。
+
+在小程序里选一个具体画面即可进入手动模式。轻敲底座，鱼缸会按已保存的顺序切到下一项。如果当前画面不在列表里，第一次轻敲会从第一项开始。离线版依次切换水草缸、斗鱼和沉木缸。自动轮播、定时熄屏和蓝牙配对期间，敲击只计数。
+
+串口波特率为 115200，输入 `VIB` 查看状态。轻敲底座，观察开关指示灯和输出中的 `count`。若静止时计数持续增加，或轻敲没有反应，小幅调整模块电位器，再保持静止重启。若需换引脚，可在 `menuconfig` 的 `Prism aquarium display` 下修改 `AQUARIUM_VIBRATION_GPIO`，设为 `-1` 可禁用。
+
 ## 串口控制
 
 串口波特率为 115200。输入 `VIEW BETTA` 或 `VIEW PLANTED` 可固定斗鱼或水草缸，`VIEW AUTO` 恢复轮播。`VIEW PRISM` 保留旧版的暗底沉木混养缸，手动选择时才显示。切换无需重启。
